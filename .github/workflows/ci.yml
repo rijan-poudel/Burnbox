@@ -43,7 +43,21 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Tests (workspace)
-        run: cargo test --workspace
+        shell: bash
+        run: |
+          set +e
+          cargo test --workspace 2>&1 | tee test-output.txt
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            # Surface failing test names / panics as check-run annotations so
+            # they are visible via the API even when logs cannot be downloaded.
+            grep -nE "FAILED|panicked at|assertion|left:|right:|^---- |^failures:|test result: FAILED|error\[" test-output.txt \
+              | head -60 \
+              | while IFS= read -r line; do
+                  echo "::error title=test-failure::${line}"
+                done
+            exit "$status"
+          fi
 
       - name: Release build (burnbox)
         run: cargo build --release -p burnbox-cli --bin burnbox
