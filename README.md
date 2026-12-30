@@ -4,24 +4,33 @@
 One command strips your secrets, refuses to mount your `$HOME`, blocks your LAN, proves it with a PASS/WARN/FAIL security receipt, and burns the sandbox on exit.
 Pure Rust, zero external crates, zero `sudo` — runs on macOS Apple Silicon and Linux.
 
-```bash
-# Try it in one command (no local Rust setup — builds the tiny image, audits this repo)
+### Try it in one command
+
+From inside a checkout of this repository (comments omitted so every line pastes cleanly into zsh or bash):
+
+```sh
 docker build -t burnbox . && docker run --rm -v "$PWD:/work:ro" burnbox audit /work
 ```
 
-```bash
-# Install locally (builds from source, std-only, offline)
-curl -fsSL https://raw.githubusercontent.com/rijan-poudel/Burnbox/main/install.sh | sh
+No Docker? Build and run the binary directly (Rust 1.88+):
 
-# …or build it yourself
-cargo build --release -p burnbox-cli --bin burnbox && ./target/release/burnbox --help
+```sh
+cargo build --release -p burnbox-cli --bin burnbox && ./target/release/burnbox audit tests/fixtures/dirty-repo
 ```
 
-```bash
-burnbox run ./sketchy-takehome --profile interview   # strictest lockdown, auto-burn
-burnbox run ./webapp --open                          # tiny Linux VM, auto-forwards :5173 → localhost
+Install `burnbox` onto your `PATH` (from a checkout; never uses `sudo`, never installs packages):
+
+```sh
+sh install.sh
+```
+
+Then:
+
+```sh
+burnbox run ./sketchy-takehome --profile interview     # strictest lockdown, auto-burn
+burnbox run ./webapp --open                            # tiny Linux VM, auto-forwards :5173 to localhost
 burnbox run ./my-agent --profile agent --exec "rm -rf /"   # agent-proof; host is untouched
-burnbox audit ./dirty-repo                           # PASS/WARN/FAIL proof before you run anything
+burnbox audit ./dirty-repo                             # PASS/WARN/FAIL proof before you run anything
 ```
 
 ---
@@ -76,16 +85,13 @@ the Backend line is `[PASS]` too.
 
 ## Docker
 
-```bash
-# Build the image (tiny runtime, `burnbox` on PATH, ENTRYPOINT ["burnbox"])
-docker build -t burnbox .
+Docker Desktop (or any Docker daemon) must be running. Run these **from inside a checkout** of this repo.
 
-# Use it — mount any repo read-only and audit it
+```sh
+docker build -t burnbox .
 docker run --rm -v "$PWD:/work:ro" burnbox audit /work
 docker run --rm -v "$PWD:/work:ro" burnbox run /work --dry-run
 docker run --rm burnbox --help
-
-# Or with compose (audits the current directory out of the box)
 docker compose run --rm burnbox
 ```
 
@@ -97,24 +103,36 @@ runs `sudo`.
 
 ## Install
 
-```bash
-# One-liner: clones, builds with Cargo (std-only), installs to ~/.local/bin
-curl -fsSL https://raw.githubusercontent.com/rijan-poudel/Burnbox/main/install.sh | sh
+From a checkout of this repository (no network needed — builds in place and installs to `~/.local/bin`):
 
-# Options
-BURNBOX_PREFIX=/usr/local/bin sh install.sh   # custom install dir
-BURNBOX_REPO=file:///path/to/Burnbox sh install.sh  # build from a local clone
+```sh
+sh install.sh
+```
+
+Custom install dir or a different source repo:
+
+```sh
+BURNBOX_PREFIX=/usr/local/bin sh install.sh
+BURNBOX_REPO=https://github.com/you/Burnbox sh install.sh
+```
+
+Once the GitHub repository is **public**, this one-liner also works from anywhere:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/rijan-poudel/Burnbox/main/install.sh | sh
+```
+
+While the repository is private, `raw.githubusercontent.com` returns 404 (it does
+not serve private repos). Use one of these instead:
+
+```sh
+gh repo clone rijan-poudel/Burnbox && cd Burnbox && sh install.sh
+gh api repos/rijan-poudel/Burnbox/contents/install.sh -H "Accept: application/vnd.github.raw" | sh
 ```
 
 The installer is honest by design: it **never runs `sudo`** and **never silently
 installs packages**. If `cargo` or `git` is missing it stops and tells you what to
 install. Requires Rust 1.88+.
-
-> Note: `install.sh` is included in this repository and works from any clone
-> (`sh install.sh` or `BURNBOX_REPO=file:///path/to/clone sh install.sh`). The
-> `raw.githubusercontent.com` URL only resolves once this branch is merged to
-> `main` and the repository is public — until then use the local-clone form or
-> `cargo build --release` above.
 
 ---
 

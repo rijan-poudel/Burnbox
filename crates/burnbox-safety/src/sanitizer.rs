@@ -353,7 +353,10 @@ pub fn extract_safely(archive: &[u8], dest: &Path) -> Result<Vec<String>, String
                 if link_rel.is_absolute() || !burnbox_core::util::is_safe_relative(link_rel) {
                     return Err(format!("refusing unsafe symlink '{}'", entry.link_name));
                 }
-                let link_target = dest.join(link_rel);
+                // Compare against the canonical destination: on macOS `temp_dir`
+                // lives under /var, a symlink to /private/var, so a non-canonical
+                // `dest` would spuriously fail `starts_with`.
+                let link_target = dest_canon.join(link_rel);
                 if !link_target.starts_with(&dest_canon) {
                     return Err(format!("archive symlink escapes destination: {}", entry.path));
                 }
