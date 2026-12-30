@@ -1,0 +1,432 @@
+//! Dependency-free command-line parser for the `burnbox` binary.
+
+use burnbox_core::types::{NetMode, Profile, Tier};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Run(RunArgs),
+    Init(InitArgs),
+    Audit(AuditArgs),
+    Doctor,
+    Ls,
+    Ports(Option<String>),
+    Diff(Option<String>),
+    Pull(PullArgs),
+    Undo(Option<String>),
+    Burn(BurnArgs),
+    Gc,
+    Help,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunArgs {
+    pub target: Option<String>,
+    pub tier: Option<Tier>,
+    pub profile: Option<Profile>,
+    pub net: Option<NetMode>,
+    pub allow: Vec<String>,
+    pub allow_upload: Vec<String>,
+    pub gpu: bool,
+    pub clipboard: Option<bool>,
+    pub ports: Vec<u16>,
+    pub open: bool,
+    pub max_mem: Option<String>,
+    pub max_cpus: Option<u32>,
+    pub max_disk: Option<String>,
+    pub keep: bool,
+    pub dry_run: bool,
+    pub exec: Option<String>,
+    pub env: Vec<(String, String)>,
+    pub include_deps: bool,
+    pub expose_lan: bool,
+    pub fast: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InitArgs {
+    pub tier: Option<String>,
+    pub confirm: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AuditArgs {
+    pub target: Option<String>,
+    pub tier: Option<Tier>,
+    pub profile: Option<Profile>,
+    pub net: Option<NetMode>,
+    pub allow: Vec<String>,
+    pub allow_upload: Vec<String>,
+    pub gpu: bool,
+    pub clipboard: Option<bool>,
+    pub max_cpus: Option<u32>,
+    pub max_mem: Option<String>,
+    pub include_deps: bool,
+    pub fast: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PullArgs {
+    pub run_id: Option<String>,
+    pub subpath: Option<String>,
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BurnArgs {
+    pub run_id: Option<String>,
+    pub all: bool,
+}
+
+pub const HELP_TEXT: &str = "\
+burnbox — zero-trust ephemeral sandboxes for untrusted repos, build scripts, and AI agents
+
+USAGE:
+    burnbox run [TARGET] [OPTIONS]      Auto-route, audit, boot, auto-localhost, burn on exit
+    burnbox audit [TARGET] [OPTIONS]    Pre-flight PASS/WARN/FAIL security receipt
+    burnbox init [--tier linux|macos|all] [--yes]
+                                        One-time base image setup with disk-size confirmation
+    burnbox doctor                      Check hardware, backends, disk, permissions
+    burnbox ls                          List active/kept sandboxes and disk usage
+    burnbox ports [RUN_ID]              Live forwarded localhost URLs
+    burnbox diff [RUN_ID]               Unified diff of changes made inside the sandbox
+    burnbox pull [RUN_ID] [SUBPATH] [--force]
+                                        Copy reviewed changes back (with lossless backup)
+    burnbox undo [RUN_ID]               Lossless rollback of the last `pull`
+    burnbox burn [RUN_ID | --all]       Stop and delete ephemeral sandboxes (keeps base images)
+    burnbox gc                          Reap orphaned/crashed sandboxes
+    burnbox help | --help | --version
+
+RUN OPTIONS:
+    --tier auto|lite|linux|macos        Override auto-detected tier
+    --profile web|api|android|macos|interview|agent
+    --net allowlist|nat|none            Default: allowlist (LAN/loopback/metadata always blocked)
+    --allow DOMAIN                      Allow additional read-only (GET/HEAD) domain
+    --allow-upload DOMAIN               Allow POST/PUT/PATCH/DELETE to a specific domain
+    --gpu                               Request virtio-gpu/Venus acceleration (Tier 2)
+    --clipboard off|on                  Default: off
+    -p, --port PORT                     Pre-forward a specific guest port (repeatable)
+    --open                              Open host browser once a web port responds
+    --max-mem 4G --max-cpus 4 --max-disk 20G
+    --keep                              Preserve delta overlay after exit
+    --dry-run                           Print audit receipt, skipped secrets, execution plan
+    --exec \"CMD\"                        Run command and exit (ideal for CI and agents)
+    --env KEY=VAL                       Pass explicit safe env var (repeatable)
+    --include-deps                      Include node_modules/target/.venv in the sync
+    --expose-lan                        Bind port proxies on 0.0.0.0 (default: 127.0.0.1 only)
+    --fast                              Prefer Tier 1 lite for a single script
+";
+
+fn needs_value(flag: &str, args: &[String], i: &mut usize) -> Result<String, String> {
+    if *i + 1 >= args.len() {
+        return Err(format!("option '{flag}' requires a value"));
+    }
+    *i += 1;
+    Ok(args[*i].clone())
+}
+
+fn parse_bool_flag(flag: &str, value: &str) -> Result<bool, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" | "yes" => Ok(true),
+        "off" | "false" | "0" | "no" => Ok(false),
+        _ => Err(format!("option '{flag}' expects on|off, got '{value}'")),
+    }
+}
+
+fn parse_port(value: &str) -> Result<u16, String> {
+    let port: u16 = value
+        .parse()
+        .map_err(|_| format!("invalid port '{value}' (expected 1-65535)"))?;
+    if port == 0 {
+        return Err("port must be between 1 and 65535".into());
+    }
+    Ok(port)
+}
+
+pub fn parse(argv: &[String]) -> Result<Command, String> {
+    if argv.is_empty() {
+        return Ok(Command::Help);
+    }
+    let first = argv[0].as_str();
+    let rest = &argv[1..];
+    match first {
+        "help" | "--help" | "-h" => Ok(Command::Help),
+        "--version" | "-V" | "version" => Ok(Command::Help),
+        "run" => parse_run(rest).map(Command::Run),
+        "audit" => parse_audit(rest).map(Command::Audit),
+        "init" => parse_init(rest).map(Command::Init),
+        "doctor" => Ok(Command::Doctor),
+        "ls" | "list" => Ok(Command::Ls),
+        "ports" => Ok(Command::Ports(rest.first().cloned())),
+        "diff" => Ok(Command::Diff(rest.first().cloned())),
+        "pull" => parse_pull(rest).map(Command::Pull),
+        "undo" => Ok(Command::Undo(rest.first().cloned())),
+        "burn" => parse_burn(rest).map(Command::Burn),
+        "gc" | "reap" => Ok(Command::Gc),
+        other => Err(format!(
+            "unknown command '{other}'. Run `burnbox --help` for usage."
+        )),
+    }
+}
+
+fn parse_run(args: &[String]) -> Result<RunArgs, String> {
+    let mut out = RunArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (arg, None),
+        };
+        let mut take = |flag: &str| -> Result<String, String> {
+            if let Some(v) = inline_value.clone() {
+                Ok(v)
+            } else {
+                needs_value(flag, args, &mut i)
+            }
+        };
+        match flag {
+            "--tier" => {
+                let v = take("--tier")?;
+                out.tier = match v.to_ascii_lowercase().as_str() {
+                    "auto" => None,
+                    _ => Some(v.parse::<Tier>()?),
+                };
+            }
+            "--profile" => out.profile = Some(take("--profile")?.parse::<Profile>()?),
+            "--net" => out.net = Some(take("--net")?.parse::<NetMode>()?),
+            "--allow" => out.allow.push(take("--allow")?),
+            "--allow-upload" => out.allow_upload.push(take("--allow-upload")?),
+            "--gpu" => out.gpu = true,
+            "--clipboard" => {
+                let v = take("--clipboard")?;
+                out.clipboard = Some(parse_bool_flag("--clipboard", &v)?);
+            }
+            "-p" | "--port" => out.ports.push(parse_port(&take(flag)?)?),
+            "--open" => out.open = true,
+            "--max-mem" => out.max_mem = Some(take("--max-mem")?),
+            "--max-cpus" => {
+                let v = take("--max-cpus")?;
+                out.max_cpus = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("invalid --max-cpus '{v}'"))?,
+                );
+            }
+            "--max-disk" => out.max_disk = Some(take("--max-disk")?),
+            "--keep" => out.keep = true,
+            "--dry-run" => out.dry_run = true,
+            "--exec" => out.exec = Some(take("--exec")?),
+            "--env" => {
+                let v = take("--env")?;
+                out.env.push(burnbox_safety::env::parse_env_arg(&v)?);
+            }
+            "--include-deps" => out.include_deps = true,
+            "--expose-lan" => out.expose_lan = true,
+            "--fast" => out.fast = true,
+            "--no-fast" => out.fast = false,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown run option '{other}'"));
+            }
+            _ => {
+                if out.target.is_some() {
+                    return Err(format!("unexpected extra positional argument '{arg}'"));
+                }
+                out.target = Some(arg.to_string());
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn parse_audit(args: &[String]) -> Result<AuditArgs, String> {
+    let mut out = AuditArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (arg, None),
+        };
+        let mut take = |flag: &str| -> Result<String, String> {
+            if let Some(v) = inline_value.clone() {
+                Ok(v)
+            } else {
+                needs_value(flag, args, &mut i)
+            }
+        };
+        match flag {
+            "--tier" => {
+                let v = take("--tier")?;
+                out.tier = match v.to_ascii_lowercase().as_str() {
+                    "auto" => None,
+                    _ => Some(v.parse::<Tier>()?),
+                };
+            }
+            "--profile" => out.profile = Some(take("--profile")?.parse::<Profile>()?),
+            "--net" => out.net = Some(take("--net")?.parse::<NetMode>()?),
+            "--allow" => out.allow.push(take("--allow")?),
+            "--allow-upload" => out.allow_upload.push(take("--allow-upload")?),
+            "--gpu" => out.gpu = true,
+            "--clipboard" => {
+                let v = take("--clipboard")?;
+                out.clipboard = Some(parse_bool_flag("--clipboard", &v)?);
+            }
+            "--max-cpus" => {
+                let v = take("--max-cpus")?;
+                out.max_cpus = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| format!("invalid --max-cpus '{v}'"))?,
+                );
+            }
+            "--max-mem" => out.max_mem = Some(take("--max-mem")?),
+            "--include-deps" => out.include_deps = true,
+            "--fast" => out.fast = true,
+            "--no-fast" => out.fast = false,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown audit option '{other}'"));
+            }
+            _ => {
+                if out.target.is_some() {
+                    return Err(format!("unexpected extra positional argument '{arg}'"));
+                }
+                out.target = Some(arg.to_string());
+            }
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn parse_init(args: &[String]) -> Result<InitArgs, String> {
+    let mut out = InitArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tier" => {
+                let v = needs_value("--tier", args, &mut i)?;
+                match v.to_ascii_lowercase().as_str() {
+                    "linux" | "macos" | "all" => out.tier = Some(v.to_ascii_lowercase()),
+                    other => {
+                        return Err(format!(
+                            "invalid --tier '{other}' for init (expected linux|macos|all)"
+                        ))
+                    }
+                }
+            }
+            "--yes" | "-y" => out.confirm = true,
+            other => return Err(format!("unknown init option '{other}'")),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn parse_pull(args: &[String]) -> Result<PullArgs, String> {
+    let mut out = PullArgs::default();
+    let mut positionals = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--force" | "-f" => out.force = true,
+            other if other.starts_with('-') => return Err(format!("unknown pull option '{other}'")),
+            other => positionals.push(other.to_string()),
+        }
+    }
+    if positionals.len() > 2 {
+        return Err("pull accepts at most [RUN_ID] [SUBPATH]".into());
+    }
+    let mut it = positionals.into_iter();
+    out.run_id = it.next();
+    out.subpath = it.next();
+    Ok(out)
+}
+
+fn parse_burn(args: &[String]) -> Result<BurnArgs, String> {
+    let mut out = BurnArgs::default();
+    for arg in args {
+        match arg.as_str() {
+            "--all" | "-a" => out.all = true,
+            other if other.starts_with('-') => return Err(format!("unknown burn option '{other}'")),
+            other => {
+                if out.run_id.is_some() {
+                    return Err("burn accepts at most one RUN_ID".into());
+                }
+                out.run_id = Some(other.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_run_flags() {
+        let cmd = parse(&v(&[
+            "run", "./repo", "--tier", "linux", "--profile", "agent", "--net", "nat",
+            "--allow", "example.com", "--allow-upload", "upload.example.com", "--gpu",
+            "--clipboard", "off", "-p", "3000", "--port", "8080", "--open", "--max-mem", "2G",
+            "--max-cpus", "2", "--keep", "--dry-run", "--exec", "echo hi", "--env", "TZ=UTC",
+        ]))
+        .unwrap();
+        let Command::Run(r) = cmd else {
+            panic!("expected run command");
+        };
+        assert_eq!(r.target.as_deref(), Some("./repo"));
+        assert_eq!(r.tier, Some(Tier::Linux));
+        assert_eq!(r.profile, Some(Profile::Agent));
+        assert_eq!(r.net, Some(NetMode::Nat));
+        assert_eq!(r.allow, vec!["example.com"]);
+        assert_eq!(r.allow_upload, vec!["upload.example.com"]);
+        assert_eq!(r.ports, vec![3000, 8080]);
+        assert_eq!(r.max_mem.as_deref(), Some("2G"));
+        assert_eq!(r.max_cpus, Some(2));
+        assert_eq!(r.exec.as_deref(), Some("echo hi"));
+        assert_eq!(r.env, vec![("TZ".to_string(), "UTC".to_string())]);
+        assert!(r.keep && r.dry_run && r.open && r.gpu);
+        assert_eq!(r.clipboard, Some(false));
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(parse(&v(&["nope"])).is_err());
+        assert!(parse(&v(&["run", "--port", "0"])).is_err());
+        assert!(parse(&v(&["run", "--port", "abc"])).is_err());
+        assert!(parse(&v(&["run", "--net", "bogus"])).is_err());
+        assert!(parse(&v(&["run", "--clipboard", "maybe"])).is_err());
+        assert!(parse(&v(&["run", "--env", "NOEQUALS"])).is_err());
+        assert!(parse(&v(&["run", "--unknown"])).is_err());
+        assert!(parse(&v(&["init", "--tier", "windows"])).is_err());
+        assert!(parse(&v(&["run", "a", "b"])).is_err());
+    }
+
+    #[test]
+    fn parses_subcommands() {
+        assert_eq!(parse(&v(&["doctor"])).unwrap(), Command::Doctor);
+        assert_eq!(parse(&v(&["ls"])).unwrap(), Command::Ls);
+        assert_eq!(parse(&v(&["ports", "bb-1"])).unwrap(), Command::Ports(Some("bb-1".into())));
+        assert_eq!(parse(&v(&["diff"])).unwrap(), Command::Diff(None));
+        let Command::Pull(p) = parse(&v(&["pull", "bb-1", "dist", "--force"])).unwrap() else {
+            panic!()
+        };
+        assert_eq!(p.run_id.as_deref(), Some("bb-1"));
+        assert_eq!(p.subpath.as_deref(), Some("dist"));
+        assert!(p.force);
+        let Command::Burn(b) = parse(&v(&["burn", "--all"])).unwrap() else {
+            panic!()
+        };
+        assert!(b.all);
+        let Command::Init(i) = parse(&v(&["init", "--tier", "all", "--yes"])).unwrap() else {
+            panic!()
+        };
+        assert_eq!(i.tier.as_deref(), Some("all"));
+        assert!(i.confirm);
+        assert_eq!(parse(&v(&["help"])).unwrap(), Command::Help);
+        assert_eq!(parse(&[]).unwrap(), Command::Help);
+    }
+}

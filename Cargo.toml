@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/burnbox-core",
+    "crates/burnbox-safety",
+    "crates/burnbox-net",
+    "crates/burnbox-backend",
+    "crates/burnbox-cli",
+]
+
+# Root package exists only to host the cross-crate integration test at
+# tests/integration_lifecycle.rs (a workspace root without a package cannot
+# discover integration tests).
+[package]
+name = "burnbox-workspace-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+autotests = false
+autobins = false
+autoexamples = false
+autobenches = false
+
+[[test]]
+name = "integration_lifecycle"
+path = "tests/integration_lifecycle.rs"
+
+[dev-dependencies]
+burnbox-core = { path = "crates/burnbox-core" }
+burnbox-safety = { path = "crates/burnbox-safety" }
+burnbox-net = { path = "crates/burnbox-net" }
+burnbox-backend = { path = "crates/burnbox-backend" }
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rijan-poudel/Burnbox"
+rust-version = "1.88"
+
+[profile.release]
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"

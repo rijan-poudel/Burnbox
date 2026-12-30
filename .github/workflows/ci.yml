@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  build-test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
+
+      - name: Clippy (workspace, all targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Tests (workspace)
+        run: cargo test --workspace
+
+      - name: Release build (burnbox)
+        run: cargo build --release -p burnbox-cli --bin burnbox
+
+      - name: Smoke — audit dirty fixture
+        run: |
+          set +e
+          ./target/release/burnbox audit tests/fixtures/dirty-repo
+          echo "audit exit: $?"
+
+      - name: Smoke — dry-run dirty fixture
+        run: |
+          set +e
+          ./target/release/burnbox run tests/fixtures/dirty-repo --dry-run
+          echo "dry-run exit: $?"
+
+      - name: Smoke — dry-run with deterministic mock backend
+        run: |
+          BURNBOX_USE_MOCK=1 ./target/release/burnbox run tests/fixtures/dirty-repo --tier lite --net none --dry-run

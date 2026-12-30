@@ -1,0 +1,8 @@
+[package]
+name = "burnbox-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared types, configuration, profiles, and auto-routing for Burnbox"
+
+[dependencies]

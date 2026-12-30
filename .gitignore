@@ -1,0 +1,11 @@
+# Rust build output
+/target/
+**/*.rs.bk
+
+# OS noise
+.DS_Store
+Thumbs.db
+
+# Burnbox runtime state (never commit sandbox state or backups)
+.burnbox/
+*.tmp

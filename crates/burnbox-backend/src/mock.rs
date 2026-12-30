@@ -1,0 +1,252 @@
+//! Deterministic in-memory backend for `--dry-run` and lifecycle tests.
+
+use crate::traits::{ExecResult, GuestTransport, HypervisorBackend, InstanceHandle, SnapshotMeta};
+use burnbox_core::types::{BackendCaps, PrereqReport, SandboxSpec};
+use burnbox_core::{util, Config};
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone)]
+pub struct MockInstance {
+    pub handle: InstanceHandle,
+    pub tar_bytes: Vec<u8>,
+    pub exec_history: Vec<String>,
+    pub started: bool,
+    pub stopped: bool,
+    pub destroyed: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct MockBackend {
+    instances: Mutex<HashMap<String, MockInstance>>,
+}
+
+impl MockBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn state(&self, id: &str) -> Option<MockInstance> {
+        self.instances.lock().unwrap().get(id).cloned()
+    }
+
+    pub fn exec_history(&self, id: &str) -> Vec<String> {
+        self.state(id).map(|s| s.exec_history).unwrap_or_default()
+    }
+}
+
+impl HypervisorBackend for MockBackend {
+    fn id(&self) -> &'static str {
+        "mock"
+    }
+
+    fn caps(&self) -> BackendCaps {
+        BackendCaps {
+            gpu: true,
+            balloon: true,
+            snapshots: true,
+            nested_virt: true,
+            gui: true,
+            clipboard: false,
+            auto_localhost: true,
+            kernel_isolation: true,
+        }
+    }
+
+    fn check_prereqs(&self, _spec: &SandboxSpec, _config: &Config) -> PrereqReport {
+        PrereqReport::ready()
+    }
+
+    fn create_instance(&self, spec: &SandboxSpec, _config: &Config) -> Result<InstanceHandle, String> {
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("mode".into(), "dry-run".into());
+        let handle = InstanceHandle {
+            id: spec.id.clone(),
+            backend: self.id().into(),
+            workdir: spec.workdir.clone(),
+            vm_name: Some(format!("burnbox-{}", spec.id)),
+            pid: None,
+            guest_ip: None,
+            meta,
+        };
+        self.instances.lock().unwrap().insert(
+            spec.id.clone(),
+            MockInstance {
+                handle: handle.clone(),
+                tar_bytes: Vec::new(),
+                exec_history: Vec::new(),
+                started: false,
+                stopped: false,
+                destroyed: false,
+            },
+        );
+        Ok(handle)
+    }
+
+    fn start(&self, handle: &InstanceHandle, _spec: &SandboxSpec) -> Result<GuestTransport, String> {
+        let mut map = self.instances.lock().unwrap();
+        let inst = map
+            .get_mut(&handle.id)
+            .ok_or_else(|| format!("unknown mock instance '{}'", handle.id))?;
+        inst.started = true;
+        Ok(GuestTransport {
+            kind: "mock".into(),
+            endpoint: "in-memory://burnbox".into(),
+        })
+    }
+
+    fn sync_in(&self, handle: &InstanceHandle, tar_bytes: &[u8]) -> Result<(), String> {
+        let mut map = self.instances.lock().unwrap();
+        let inst = map
+            .get_mut(&handle.id)
+            .ok_or_else(|| format!("unknown mock instance '{}'", handle.id))?;
+        inst.tar_bytes = tar_bytes.to_vec();
+        Ok(())
+    }
+
+    fn exec(
+        &self,
+        handle: &InstanceHandle,
+        cmd: &str,
+        _env: &[(String, String)],
+        cwd: &str,
+    ) -> Result<ExecResult, String> {
+        let mut map = self.instances.lock().unwrap();
+        let inst = map
+            .get_mut(&handle.id)
+            .ok_or_else(|| format!("unknown mock instance '{}'", handle.id))?;
+        inst.exec_history.push(cmd.to_string());
+        Ok(ExecResult {
+            exit_code: 0,
+            stdout: format!("[mock] exec in {cwd}: {cmd}\n").into_bytes(),
+            stderr: Vec::new(),
+        })
+    }
+
+    fn bridge_port(
+        &self,
+        _handle: &InstanceHandle,
+        guest_port: u16,
+        _host_stream: std::net::TcpStream,
+    ) -> Result<(), String> {
+        Err(format!(
+            "mock backend has no live guest TCP stack (port :{guest_port})"
+        ))
+    }
+
+    fn pause_snapshot(&self, handle: &InstanceHandle, path: &Path) -> Result<SnapshotMeta, String> {
+        let inst = self
+            .state(&handle.id)
+            .ok_or_else(|| format!("unknown mock instance '{}'", handle.id))?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(path, &inst.tar_bytes).map_err(|e| e.to_string())?;
+        Ok(SnapshotMeta {
+            id: format!("{}-snap", handle.id),
+            path: path.to_path_buf(),
+            created_at: util::now_iso8601(),
+            parent: None,
+            source_vm: handle.id.clone(),
+        })
+    }
+
+    fn restore_snapshot(&self, snap: &SnapshotMeta, new_id: &str) -> Result<InstanceHandle, String> {
+        let tar_bytes = fs::read(&snap.path).map_err(|e| e.to_string())?;
+        let handle = InstanceHandle {
+            id: new_id.to_string(),
+            backend: self.id().into(),
+            workdir: snap.path.parent().unwrap_or(Path::new("/tmp")).join(new_id),
+            vm_name: Some(format!("burnbox-{new_id}")),
+            pid: None,
+            guest_ip: None,
+            meta: std::collections::BTreeMap::new(),
+        };
+        self.instances.lock().unwrap().insert(
+            new_id.to_string(),
+            MockInstance {
+                handle: handle.clone(),
+                tar_bytes,
+                exec_history: Vec::new(),
+                started: true,
+                stopped: false,
+                destroyed: false,
+            },
+        );
+        Ok(handle)
+    }
+
+    fn stop(&self, handle: &InstanceHandle) -> Result<(), String> {
+        if let Some(inst) = self.instances.lock().unwrap().get_mut(&handle.id) {
+            inst.stopped = true;
+        }
+        Ok(())
+    }
+
+    fn destroy(&self, handle: &InstanceHandle) -> Result<(), String> {
+        if let Some(inst) = self.instances.lock().unwrap().get_mut(&handle.id) {
+            inst.stopped = true;
+            inst.destroyed = true;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burnbox_core::types::{Profile, Tier};
+
+    fn spec(id: &str) -> SandboxSpec {
+        burnbox_core::build_spec(
+            id.into(),
+            std::env::temp_dir(),
+            Tier::Linux,
+            Profile::Web,
+            &Config::builtin(),
+            None,
+            vec![],
+            vec![],
+            false,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            vec![],
+            Some("echo hi".into()),
+            None,
+        )
+    }
+
+    #[test]
+    fn full_mock_lifecycle() {
+        let backend = MockBackend::new();
+        let cfg = Config::builtin();
+        let s = spec("bb-mock-1");
+        assert!(backend.check_prereqs(&s, &cfg).ok);
+        let h = backend.create_instance(&s, &cfg).unwrap();
+        backend.start(&h, &s).unwrap();
+        backend.sync_in(&h, b"tar-bytes").unwrap();
+        let out = backend.exec(&h, "echo hi", &[], "/workspace").unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert!(String::from_utf8_lossy(&out.stdout).contains("echo hi"));
+        let snap_path = std::env::temp_dir().join("bb-mock-snap.bin");
+        let snap = backend.pause_snapshot(&h, &snap_path).unwrap();
+        let h2 = backend.restore_snapshot(&snap, "bb-mock-2").unwrap();
+        assert_eq!(h2.id, "bb-mock-2");
+        assert_eq!(backend.state("bb-mock-2").unwrap().tar_bytes, b"tar-bytes");
+        backend.stop(&h).unwrap();
+        backend.destroy(&h).unwrap();
+        assert!(backend.state("bb-mock-1").unwrap().destroyed);
+        let _ = std::fs::remove_file(snap_path);
+    }
+}

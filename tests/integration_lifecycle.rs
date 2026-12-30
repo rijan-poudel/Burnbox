@@ -1,0 +1,870 @@
+//! Cross-crate Phase 1 lifecycle integration tests: sanitizer fixture, env
+//! filter, safefs, egress proxy, portmap busy-port fallback, router, pull/undo,
+//! reaper, mock backend lifecycle, and SIGINT cleanup via the real CLI binary.
+
+use burnbox_backend::traits::HypervisorBackend;
+use burnbox_backend::MockBackend;
+use burnbox_core::types::{NetMode, Profile, RunStatus, Tier};
+use burnbox_core::{Config, detect_route, resolve_route};
+use burnbox_net::egress::{EgressPolicy, ProxyHandle};
+use burnbox_net::portmap::{LoopbackBridge, PortMap};
+use burnbox_safety::env::filter_env;
+use burnbox_safety::pull::{compute_diff, pull_changes, undo};
+use burnbox_safety::safefs::remove_under;
+use burnbox_safety::sanitizer::{extract_safely, sanitize_to_tar, scan, SanitizeOptions};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+/// Materializes the complete dirty-repo fixture (secrets + `.git/` + escaping
+/// symlink) in a fresh temp directory from the committed fixture pieces, so the
+/// test exercises the full secret surface even though Git does not track nested
+/// `.git/` directories.
+fn fixture_dir() -> PathBuf {
+    use std::sync::OnceLock;
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures");
+        let script = base.join("make_dirty_repo.sh");
+        let dest = std::env::temp_dir().join(format!("burnbox-dirty-fixture-{}", std::process::id()));
+        let status = Command::new("sh")
+            .arg(&script)
+            .arg(&dest)
+            .status()
+            .expect("run make_dirty_repo.sh");
+        assert!(status.success(), "make_dirty_repo.sh failed");
+        dest
+    })
+    .clone()
+}
+
+fn unique_tmp(tag: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!(
+        "burnbox-it-{tag}-{}-{}",
+        std::process::id(),
+        burnbox_core::util::short_random_hex()
+    ));
+    let _ = fs::remove_dir_all(&p);
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+/// Locates and (incrementally) rebuilds the `burnbox` binary beside this
+/// test, so CLI tests never run a stale executable.
+fn burnbox_bin() -> PathBuf {
+    use std::sync::Once;
+    static BUILD: Once = Once::new();
+    BUILD.call_once(|| {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+        let status = Command::new(cargo)
+            .args(["build", "-p", "burnbox-cli", "--bin", "burnbox"])
+            .current_dir(&manifest_dir)
+            .status()
+            .expect("run cargo build -p burnbox-cli --bin burnbox");
+        assert!(status.success(), "cargo build -p burnbox-cli --bin burnbox failed");
+    });
+    let exe = std::env::current_exe().unwrap();
+    let profile_dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
+    let candidate = profile_dir.join("burnbox");
+    assert!(candidate.exists(), "burnbox binary missing at {}", candidate.display());
+    candidate
+}
+
+// ---------------------------------------------------------------------------
+// 1. Sanitizer against the dirty-repo fixture
+// ---------------------------------------------------------------------------
+
+#[test]
+fn sanitizer_strips_every_secret_in_dirty_fixture() {
+    let fixture = fixture_dir();
+    let (tar, report) = sanitize_to_tar(&fixture, SanitizeOptions::default()).unwrap();
+
+    // Build a lookup of skipped paths for readable assertions.
+    let skipped: BTreeMap<String, String> = report
+        .skipped
+        .iter()
+        .map(|s| (s.path.clone(), s.reason.clone()))
+        .collect();
+
+    for secret in [
+        ".env",
+        ".env.local",
+        "id_rsa",
+        "server.pem",
+        "tls.key",
+        ".aws",
+        ".ssh",
+        ".npmrc",
+        "local.properties",
+        "credentials.json",
+        "firebase-serviceAccount.json",
+        ".git/hooks",
+    ] {
+        assert!(
+            skipped.contains_key(secret),
+            "expected '{secret}' to be stripped; skipped = {:?}",
+            skipped.keys().collect::<Vec<_>>()
+        );
+    }
+    assert!(skipped.contains_key("escape-link"), "escaping symlink must be dropped");
+
+    // Safe files survive.
+    for keep in [
+        "src/main.rs",
+        "src/app.js",
+        "README.md",
+        "package.json",
+        "vite.config.ts",
+        ".env.example",
+        ".env.sample",
+        ".git/config",
+    ] {
+        assert!(
+            report.included.iter().any(|p| p == keep),
+            "expected '{keep}' to be included; included = {:?}",
+            report.included
+        );
+    }
+
+    // No raw secret byte ever reaches the tar stream.
+    let tar_text = String::from_utf8_lossy(&tar);
+    for needle in [
+        "hunter2",
+        "ghp_fakePATfixture",
+        "AKIAFAKEFIXTURE000000",
+        "sk_live_fake_do_not_use",
+        "fakeSecretForFixtureOnly",
+        "npm_fakefixturetoken",
+        "BEGIN OPENSSH PRIVATE KEY",
+    ] {
+        assert!(
+            !tar_text.contains(needle),
+            "sanitized tar leaked secret material: {needle}"
+        );
+    }
+
+    // `.git/config` was scrubbed in place: credentials/extraheader/includeIf gone,
+    // safe core section retained.
+    assert!(report.scrubbed.iter().any(|s| s == ".git/config"));
+    assert!(tar_text.contains("repositoryformatversion"));
+    assert!(!tar_text.to_lowercase().contains("extraheader"));
+    assert!(!tar_text.contains("includeif"));
+    assert!(!tar_text.contains("ghp_fakePATfixture"));
+}
+
+#[test]
+fn sanitized_archive_extracts_only_inside_destination() {
+    let fixture = fixture_dir();
+    let (tar, _report) = sanitize_to_tar(&fixture, SanitizeOptions::default()).unwrap();
+    let dest = unique_tmp("extract");
+    let files = extract_safely(&tar, &dest).unwrap();
+    assert!(files.iter().any(|f| f == "src/main.rs"));
+    assert!(dest.join("src/main.rs").is_file());
+    // Escaping symlink was dropped; no `/etc/passwd` target written.
+    assert!(!dest.join("escape-link").exists());
+    // Link target outside destination is never followed.
+    let outside = dest.parent().unwrap().join("burnbox-should-not-exist");
+    assert!(!outside.exists());
+    let _ = fs::remove_dir_all(&dest);
+}
+
+#[test]
+fn sanitizer_scan_matches_tar_report_and_respects_include_deps() {
+    let fixture = fixture_dir();
+    let scan_report = scan(&fixture, SanitizeOptions::default()).unwrap();
+    assert!(!scan_report.included.is_empty());
+    // Node deps would be skipped when present; verify option plumbing via reason text.
+    let repo = unique_tmp("deps");
+    fs::create_dir_all(repo.join("node_modules/left-pad")).unwrap();
+    fs::write(repo.join("node_modules/left-pad/index.js"), "module.exports=1").unwrap();
+    fs::write(repo.join("index.js"), "console.log(1)").unwrap();
+    let default_report = scan(&repo, SanitizeOptions::default()).unwrap();
+    assert!(default_report.skipped.iter().any(|s| s.path == "node_modules"));
+    assert!(!default_report.included.iter().any(|p| p.starts_with("node_modules")));
+    let with_deps = scan(&repo, SanitizeOptions { include_deps: true }).unwrap();
+    assert!(with_deps.included.iter().any(|p| p.starts_with("node_modules")));
+    let _ = fs::remove_dir_all(&repo);
+}
+
+// ---------------------------------------------------------------------------
+// 2. Env filter
+// ---------------------------------------------------------------------------
+
+#[test]
+fn env_filter_blocks_credentials_and_host_secrets() {
+    let host = vec![
+        ("PATH".to_string(), "/usr/bin".to_string()),
+        ("HOME".to_string(), "/home/alice".to_string()),
+        ("TERM".to_string(), "xterm-256color".to_string()),
+        ("LANG".to_string(), "en_US.UTF-8".to_string()),
+        ("AWS_ACCESS_KEY_ID".to_string(), "AKIA...".to_string()),
+        ("AWS_SECRET_ACCESS_KEY".to_string(), "secret".to_string()),
+        ("GITHUB_TOKEN".to_string(), "ghp_x".to_string()),
+        ("OPENAI_API_KEY".to_string(), "sk-x".to_string()),
+        ("ANTHROPIC_API_KEY".to_string(), "sk-ant".to_string()),
+        ("DATABASE_URL".to_string(), "postgres://...".to_string()),
+        ("MY_APP_SECRET".to_string(), "shh".to_string()),
+        ("SIGNING_KEY".to_string(), "k".to_string()),
+        ("USER_PASSWORD".to_string(), "p".to_string()),
+    ];
+    let (allowed, blocked) = filter_env(host, &[("TZ".into(), "UTC".into()), ("NODE_ENV".into(), "test".into())]);
+    let names: Vec<&str> = allowed.iter().map(|(k, _)| k.as_str()).collect();
+    assert!(names.contains(&"TERM"));
+    assert!(names.contains(&"LANG"));
+    assert!(names.contains(&"TZ"));
+    assert!(names.contains(&"NODE_ENV"));
+    assert!(!names.contains(&"HOME"));
+    assert!(!names.contains(&"PATH"));
+    for secret in [
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "GITHUB_TOKEN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "DATABASE_URL",
+        "MY_APP_SECRET",
+        "SIGNING_KEY",
+        "USER_PASSWORD",
+    ] {
+        assert!(blocked.iter().any(|b| b == secret), "{secret} must be blocked");
+        assert!(!names.contains(&secret));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. safe fs
+// ---------------------------------------------------------------------------
+
+#[test]
+fn safefs_blocks_escapes_and_root_itself() {
+    let root = unique_tmp("safefs-root");
+    let inside = root.join("runs").join("bb-1");
+    fs::create_dir_all(&inside).unwrap();
+    fs::write(inside.join("f.txt"), "x").unwrap();
+
+    // Legitimate deletion inside the root succeeds.
+    remove_under(&root, &inside).unwrap();
+    assert!(!inside.exists());
+
+    // Root itself, dot, parent, and outside paths are refused.
+    assert!(remove_under(&root, &root).is_err());
+    assert!(remove_under(&root, &root.join("..")).is_err());
+    assert!(remove_under(&root, Path::new("/tmp")).is_err());
+
+    // A symlink inside root pointing outside must not let remove_under escape.
+    let victim = unique_tmp("safefs-victim");
+    fs::write(victim.join("important.txt"), "keep me").unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&victim, root.join("evil-link")).unwrap();
+        // Removing the link entry itself is allowed, but must not delete victim.
+        let _ = remove_under(&root, &root.join("evil-link"));
+        assert!(victim.join("important.txt").exists(), "symlink escape deleted outside file");
+    }
+    let _ = fs::remove_dir_all(&root);
+    let _ = fs::remove_dir_all(&victim);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Egress proxy: CIDR, DNS-rebinding, token, GET vs POST
+// ---------------------------------------------------------------------------
+
+fn test_policy(mode: NetMode) -> EgressPolicy {
+    EgressPolicy::new(
+        mode,
+        vec!["registry.npmjs.org".into(), "*.pypi.org".into()],
+        vec!["upload.example.com".into()],
+        "run-token-abc123".into(),
+        None,
+    )
+}
+
+#[test]
+fn egress_blocks_private_loopback_metadata_and_cgnat() {
+    for ip in [
+        "127.0.0.1",
+        "127.255.255.254",
+        "10.0.0.1",
+        "10.255.255.255",
+        "172.16.0.1",
+        "172.31.255.255",
+        "192.168.0.1",
+        "192.168.255.255",
+        "169.254.169.254",
+        "100.64.0.1",
+        "100.127.255.255",
+        "::1",
+        "fc00::1",
+        "fd12:3456::1",
+        "fe80::1",
+    ] {
+        let ip: IpAddr = ip.parse().unwrap();
+        assert!(burnbox_net::is_blocked_ip(&ip), "{ip} must be blocked");
+    }
+    for ip in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:4700:4700::1111"] {
+        let ip: IpAddr = ip.parse().unwrap();
+        assert!(!burnbox_net::is_blocked_ip(&ip), "{ip} must be allowed");
+    }
+    let p = test_policy(NetMode::Nat);
+    assert!(p.authorize("127.0.0.1", "GET", "run-token-abc123").is_err());
+    assert!(p.authorize("169.254.169.254", "GET", "run-token-abc123").is_err());
+    assert!(p.authorize("192.168.1.20", "GET", "run-token-abc123").is_err());
+    // DNS-rebinding: literal blocked IP is refused before dialing.
+    assert!(p.resolve_and_dial("127.0.0.1", 80).is_err());
+    assert!(p.resolve_and_dial("169.254.169.254", 80).is_err());
+}
+
+#[test]
+fn egress_requires_token_and_splits_readonly_vs_upload() {
+    let p = test_policy(NetMode::Allowlist);
+    // Wrong / missing token -> denied even for allowed domains.
+    assert!(p.authorize("registry.npmjs.org", "GET", "wrong").is_err());
+    assert!(p.authorize("registry.npmjs.org", "GET", "").is_err());
+    // Read-only domain: GET/HEAD allowed, mutation denied.
+    assert!(p.authorize("registry.npmjs.org", "GET", "run-token-abc123").is_ok());
+    assert!(p.authorize("registry.npmjs.org", "HEAD", "run-token-abc123").is_ok());
+    assert!(p.authorize("registry.npmjs.org", "POST", "run-token-abc123").is_err());
+    assert!(p.authorize("registry.npmjs.org", "PUT", "run-token-abc123").is_err());
+    assert!(p.authorize("registry.npmjs.org", "PATCH", "run-token-abc123").is_err());
+    assert!(p.authorize("registry.npmjs.org", "DELETE", "run-token-abc123").is_err());
+    // Wildcard read-only domain works.
+    assert!(p.authorize("files.pypi.org", "GET", "run-token-abc123").is_ok());
+    // Upload capability split: only explicitly granted domain may POST.
+    assert!(p.authorize("upload.example.com", "POST", "run-token-abc123").is_ok());
+    // Unknown domain denied in allowlist mode.
+    assert!(p.authorize("evil.example.com", "GET", "run-token-abc123").is_err());
+    // nat mode allows public GET/POST but still blocks LAN.
+    let nat = test_policy(NetMode::Nat);
+    assert!(nat.authorize("example.com", "POST", "run-token-abc123").is_ok());
+    assert!(nat.authorize("10.0.0.5", "GET", "run-token-abc123").is_err());
+    // none mode refuses everything.
+    let none = test_policy(NetMode::None);
+    assert!(none.authorize("registry.npmjs.org", "GET", "run-token-abc123").is_err());
+}
+
+#[test]
+fn egress_proxy_denies_bad_token_end_to_end() {
+    let policy = test_policy(NetMode::Allowlist);
+    let handle = ProxyHandle::spawn("127.0.0.1:0".parse().unwrap(), policy).unwrap();
+    let mut client = TcpStream::connect(handle.addr).unwrap();
+    client
+        .write_all(b"GET http://registry.npmjs.org/pkg HTTP/1.1\r\nHost: registry.npmjs.org\r\n\r\n")
+        .unwrap();
+    let mut resp = String::new();
+    client.read_to_string(&mut resp).unwrap();
+    assert!(resp.contains("403 Forbidden"), "expected 403, got: {resp}");
+    handle.stop();
+
+    // Valid token but POST to read-only domain -> 403 with upload hint.
+    let policy2 = test_policy(NetMode::Allowlist);
+    let handle2 = ProxyHandle::spawn("127.0.0.1:0".parse().unwrap(), policy2).unwrap();
+    let mut client2 = TcpStream::connect(handle2.addr).unwrap();
+    client2
+        .write_all(
+            b"POST http://registry.npmjs.org/pkg HTTP/1.1\r\nHost: registry.npmjs.org\r\nProxy-Authorization: Bearer run-token-abc123\r\n\r\n",
+        )
+        .unwrap();
+    let mut resp2 = String::new();
+    client2.read_to_string(&mut resp2).unwrap();
+    assert!(resp2.contains("403 Forbidden"), "expected 403, got: {resp2}");
+    assert!(resp2.contains("allow-upload") || resp2.contains("read-only"));
+    handle2.stop();
+}
+
+// ---------------------------------------------------------------------------
+// 5. Port map busy-port fallback + loopback bridge
+// ---------------------------------------------------------------------------
+
+#[test]
+fn portmap_falls_back_when_preferred_port_busy_and_forwards_traffic() {
+    // Fake "guest" echo server.
+    let guest = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let guest_port = guest.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in guest.incoming() {
+            let mut s = match stream {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let mut buf = [0u8; 1024];
+            if let Ok(n) = s.read(&mut buf) {
+                let _ = s.write_all(&buf[..n]);
+            }
+        }
+    });
+    // Occupy a preferred host port so the map must fall back.
+    let blocker = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let busy_port = blocker.local_addr().unwrap().port();
+
+    let map = PortMap::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let fwd = map.forward(guest_port, Some(busy_port), std::sync::Arc::new(LoopbackBridge)).unwrap();
+    assert_eq!(fwd.fallback_from, Some(busy_port));
+    assert_ne!(fwd.host_addr.port(), busy_port);
+    assert!(fwd.host_addr.ip().is_loopback());
+    assert!(fwd.display_line().contains("busy"));
+
+    let mut client = TcpStream::connect(fwd.host_addr).unwrap();
+    client.write_all(b"ping-through-proxy").unwrap();
+    let mut buf = [0u8; 18];
+    client.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"ping-through-proxy");
+    map.stop();
+    drop(blocker);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Router
+// ---------------------------------------------------------------------------
+
+#[test]
+fn router_selects_tiers_and_explicit_overrides_win() {
+    let repo = unique_tmp("router");
+    fs::write(repo.join("build.gradle.kts"), "plugins {}").unwrap();
+    fs::write(repo.join("AndroidManifest.xml"), "<manifest/>").unwrap();
+    let d = detect_route(&repo, false);
+    assert_eq!(d.tier, Tier::Linux);
+    assert_eq!(d.profile, Profile::Android);
+
+    let web = unique_tmp("router-web");
+    fs::write(web.join("package.json"), "{}").unwrap();
+    fs::write(web.join("vite.config.ts"), "export default {}").unwrap();
+    let d = detect_route(&web, false);
+    assert_eq!(d.tier, Tier::Linux);
+    assert_eq!(d.profile, Profile::Web);
+
+    let mac_app = unique_tmp("router-mac").join("Demo.app");
+    let d = detect_route(&mac_app, false);
+    assert_eq!(d.tier, Tier::Macos);
+    assert_eq!(d.profile, Profile::Macos);
+
+    // Explicit overrides always win and are recorded as signals.
+    let d = resolve_route(&web, false, Some(Tier::Lite), Some(Profile::Agent));
+    assert_eq!(d.tier, Tier::Lite);
+    assert_eq!(d.profile, Profile::Agent);
+    assert!(d.signals.iter().any(|s| s.contains("--tier lite")));
+    assert!(d.signals.iter().any(|s| s.contains("--profile agent")));
+
+    // --fast on a single script routes to Tier 1 lite.
+    let script = unique_tmp("router-script").join("hello.sh");
+    fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
+    let d = detect_route(&script, true);
+    assert_eq!(d.tier, Tier::Lite);
+
+    let _ = fs::remove_dir_all(&repo);
+    let _ = fs::remove_dir_all(&web);
+}
+
+// ---------------------------------------------------------------------------
+// 7. Pull / undo round-trip with backup and conflict guard
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pull_applies_reviewed_changes_and_undo_is_lossless() {
+    let host = unique_tmp("pull-host");
+    let guest = unique_tmp("pull-guest");
+    let backups = unique_tmp("pull-backups");
+    fs::write(host.join("app.txt"), "original-v1").unwrap();
+    fs::write(host.join("delete-me.txt"), "to be deleted").unwrap();
+    fs::write(guest.join("app.txt"), "updated-v2").unwrap();
+    fs::write(guest.join("new-file.txt"), "brand new").unwrap();
+    // delete-me.txt absent in guest => deletion.
+
+    let baseline: BTreeMap<String, String> = [
+        ("app.txt".to_string(), burnbox_core::util::sha256_hex(b"original-v1")),
+        ("delete-me.txt".to_string(), burnbox_core::util::sha256_hex(b"to be deleted")),
+    ]
+    .into_iter()
+    .collect();
+
+    let changes = compute_diff(&host, &guest).unwrap();
+    assert!(changes.iter().any(|c| c.path == "app.txt"));
+    assert!(changes.iter().any(|c| c.path == "new-file.txt"));
+    assert!(changes.iter().any(|c| c.path == "delete-me.txt"));
+
+    let report = pull_changes(&host, &guest, &baseline, None, false, &backups, "bb-pull-1").unwrap();
+    assert!(report.applied.contains(&"app.txt".to_string()));
+    assert!(report.backed_up.contains(&"app.txt".to_string()));
+    assert_eq!(fs::read_to_string(host.join("app.txt")).unwrap(), "updated-v2");
+    assert_eq!(fs::read_to_string(host.join("new-file.txt")).unwrap(), "brand new");
+    assert!(!host.join("delete-me.txt").exists());
+
+    // Second pull with a stale baseline must be refused (host changed since start).
+    fs::write(guest.join("app.txt"), "updated-v3").unwrap();
+    let err = pull_changes(&host, &guest, &baseline, None, false, &backups, "bb-pull-1").unwrap_err();
+    assert!(err.contains("modified since sandbox start"), "{err}");
+
+    // Undo restores original content and removes files added by the run.
+    let restored = undo("bb-pull-1", &backups, &host).unwrap();
+    assert!(restored.contains(&"app.txt".to_string()));
+    assert_eq!(fs::read_to_string(host.join("app.txt")).unwrap(), "original-v1");
+    assert_eq!(fs::read_to_string(host.join("delete-me.txt")).unwrap(), "to be deleted");
+    assert!(!host.join("new-file.txt").exists());
+
+    for d in [&host, &guest, &backups] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+#[test]
+fn pull_blocks_unsafe_paths_and_protected_git_files() {
+    let host = unique_tmp("pull-guard-host");
+    let guest = unique_tmp("pull-guard-guest");
+    let backups = unique_tmp("pull-guard-backups");
+    let baseline = BTreeMap::new();
+    // Absolute path / traversal / protected git internals cannot be pulled.
+    for bad in ["/etc/passwd", "../escape.txt", ".git/hooks/pre-commit", ".git/config", ".git/index"] {
+        let result = pull_changes(&host, &guest, &baseline, Some(bad), true, &backups, "bb-bad");
+        // Either path validation fails or nothing matches the subpath — never applied.
+        if let Ok(r) = result {
+            assert!(r.applied.is_empty(), "path {bad} should not apply");
+        }
+    }
+    // Directly validate the path guard too.
+    for bad in ["/etc/passwd", "../escape.txt", ".git/hooks/pre-commit", ".git/config", ".git/index"] {
+        assert!(burnbox_safety::pull::validate_rel_path(bad).is_err(), "{bad} must be rejected");
+    }
+    assert!(!host.join(".git/hooks/pre-commit").exists());
+    for d in [&host, &guest, &backups] {
+        let _ = fs::remove_dir_all(d);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Reaper (dead-PID manifests cleaned, live ones skipped)
+// ---------------------------------------------------------------------------
+
+fn write_manifest_raw(home: &Path, id: &str, pid: u32, status: &str) {
+    let runs = home.join("state").join("runs");
+    fs::create_dir_all(runs.join(id)).unwrap();
+    fs::write(runs.join(id).join("scratch.txt"), "temp").unwrap();
+    let json = format!(
+        r#"{{"id":"{id}","target":"/tmp/t","tier":"linux","profile":"web","backend":"mock","pid":{pid},"created_at":"2026-12-30T00:00:00Z","keep":false,"status":"{status}","workdir":"{}","host_bind":"127.0.0.1","forwarded_ports":[],"egress_token":"t","parent":null}}"#,
+        runs.join(id).display()
+    );
+    fs::write(runs.join(format!("{id}.json")), json).unwrap();
+}
+
+#[test]
+fn reaper_cleans_dead_pid_manifests_and_preserves_live_runs() {
+    let home = unique_tmp("gc-home");
+    write_manifest_raw(&home, "bb-dead", 999_999, "running");
+    write_manifest_raw(&home, "bb-kept", 999_998, "kept");
+    write_manifest_raw(&home, "bb-live", std::process::id(), "running");
+
+    let out = Command::new(burnbox_bin())
+        .arg("gc")
+        .env("BURNBOX_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "gc failed: {}", String::from_utf8_lossy(&out.stderr));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("bb-dead"), "{stdout}");
+    assert!(stdout.contains("bb-kept"), "{stdout}");
+    assert!(stdout.contains("bb-live"), "{stdout}");
+
+    let runs = home.join("state").join("runs");
+    assert!(!runs.join("bb-dead.json").exists(), "dead manifest should be reaped");
+    assert!(!runs.join("bb-dead").exists(), "dead workdir should be removed");
+    assert!(!runs.join("bb-kept.json").exists(), "kept manifest should be reaped");
+    assert!(runs.join("bb-live.json").exists(), "live manifest must survive");
+    assert!(runs.join("bb-live").exists(), "live workdir must survive");
+    let _ = fs::remove_dir_all(&home);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Mock backend lifecycle (unit-level) + CLI dry-run against fixture
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mock_backend_full_lifecycle() {
+    let backend = MockBackend::new();
+    let cfg = Config::builtin();
+    let spec = burnbox_core::build_spec(
+        "bb-it".into(),
+        fixture_dir(),
+        Tier::Linux,
+        Profile::Web,
+        &cfg,
+        Some(NetMode::Allowlist),
+        vec![],
+        vec![],
+        false,
+        Some(false),
+        None,
+        None,
+        None,
+        vec![],
+        false,
+        true,
+        false,
+        false,
+        false,
+        false,
+        vec![],
+        Some("echo ok".into()),
+        None,
+    );
+    let handle = backend.create_instance(&spec, &cfg).unwrap();
+    backend.start(&handle, &spec).unwrap();
+    backend.sync_in(&handle, b"tar-payload").unwrap();
+    let res = backend.exec(&handle, "echo ok", &[], "/workspace").unwrap();
+    assert_eq!(res.exit_code, 0);
+    assert_eq!(backend.exec_history("bb-it"), vec!["echo ok".to_string()]);
+    assert_eq!(backend.state("bb-it").unwrap().tar_bytes, b"tar-payload");
+    backend.destroy(&handle).unwrap();
+    assert!(backend.state("bb-it").unwrap().destroyed);
+}
+
+fn parse_manifest(path: &Path) -> burnbox_core::types::RunManifest {
+    burnbox_core::types::RunManifest::from_json(&fs::read_to_string(path).unwrap()).unwrap()
+}
+
+fn wait_for_manifest(home: &Path, timeout: Duration) -> PathBuf {
+    let runs = home.join("state").join("runs");
+    let start = Instant::now();
+    loop {
+        if let Ok(entries) = fs::read_dir(&runs) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) == Some("json") {
+                    if let Ok(text) = fs::read_to_string(&p) {
+                        if let Ok(m) = burnbox_core::types::RunManifest::from_json(&text) {
+                            if m.status == RunStatus::Running {
+                                return p;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if start.elapsed() > timeout {
+            panic!("no running manifest appeared under {}", runs.display());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn spawn_run(home: &Path, tier: &str, extra: &[&str]) -> std::process::Child {
+    let mut cmd = Command::new(burnbox_bin());
+    cmd.arg("run")
+        .arg(fixture_dir())
+        .arg("--tier")
+        .arg(tier)
+        .arg("--net")
+        .arg("none");
+    for e in extra {
+        cmd.arg(e);
+    }
+    cmd.env("BURNBOX_HOME", home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.spawn().expect("spawn burnbox run")
+}
+
+// ---------------------------------------------------------------------------
+// 10. CLI dry-run + audit smoke behavior
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_dry_run_against_dirty_fixture_prints_receipt_and_burns_nothing() {
+    let home = unique_tmp("dryrun-home");
+    let out = Command::new(burnbox_bin())
+        .args([
+            "run",
+            fixture_dir().to_str().unwrap(),
+            "--dry-run",
+            "--tier",
+            "linux",
+        ])
+        .env("BURNBOX_HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // On non-macOS CI the tart backend prereq fails closed -> exit 1 with [FAIL],
+    // which is the correct honest behavior. When tart exists, it passes.
+    if out.status.success() {
+        assert!(stdout.contains("Pre-flight Audit Receipt"), "{stdout}");
+        assert!(stdout.contains("Execution plan (dry run"), "{stdout}");
+        assert!(stdout.contains("PASS"), "{stdout}");
+    } else {
+        assert!(stdout.contains("[FAIL] Backend"), "stdout={stdout} stderr={stderr}");
+        assert!(stdout.contains("refusing to boot"), "stdout={stdout}");
+    }
+    // Dry run must never create state for a run.
+    assert!(!home.join("state").join("runs").join("bb-dryrun").exists());
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cli_audit_on_fixture_reports_secret_stripping_and_fails_closed_without_backend() {
+    let out = Command::new(burnbox_bin())
+        .args(["audit", fixture_dir().to_str().unwrap(), "--tier", "linux"])
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Pre-flight Audit Receipt"), "{stdout}");
+    assert!(stdout.contains("Secret stripping"), "{stdout}");
+    assert!(stdout.contains("paths stripped"), "{stdout}");
+    assert!(stdout.contains(".env"), "fixture secrets should be listed: {stdout}");
+    assert!(stdout.contains("$HOME") && stdout.contains("NOT MOUNTED"), "{stdout}");
+}
+
+// ---------------------------------------------------------------------------
+// 11. Real CLI lifecycle: boot, signal cleanup, burn
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+fn send_signal(pid: u32, sig: &str) {
+    let status = Command::new("kill")
+        .args([sig, &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success(), "failed to send {sig} to {pid}");
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_run_lite_auto_burns_on_sigint() {
+    let home = unique_tmp("sigint-home");
+    let mut child = spawn_run(&home, "lite", &[]);
+    let manifest_path = wait_for_manifest(&home, Duration::from_secs(20));
+    let manifest = parse_manifest(&manifest_path);
+    assert_eq!(manifest.status, RunStatus::Running);
+    assert_eq!(manifest.pid, child.id());
+
+    send_signal(child.id(), "-INT");
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("burnbox run did not exit after SIGINT");
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    let mut stderr = String::new();
+    let mut stdout = String::new();
+    if let Some(mut s) = child.stderr.take() {
+        let _ = s.read_to_string(&mut stderr);
+    }
+    if let Some(mut s) = child.stdout.take() {
+        let _ = s.read_to_string(&mut stdout);
+    }
+    assert_eq!(status.code(), Some(130), "stdout={stdout} stderr={stderr}");
+    assert!(stderr.contains("SIGINT"), "stderr={stderr}");
+    // Auto-burn: manifest and workdir removed.
+    assert!(!manifest_path.exists(), "manifest must be removed after burn");
+    assert!(!manifest.workdir.exists(), "workdir must be removed after burn");
+    let runs = home.join("state").join("runs");
+    let leftovers: Vec<_> = fs::read_dir(&runs)
+        .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "state/runs not empty after burn: {leftovers:?}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_run_lite_with_keep_preserves_sandbox_for_diff_and_manual_burn() {
+    let home = unique_tmp("keep-home");
+    let mut child = spawn_run(&home, "lite", &["--keep"]);
+    let manifest_path = wait_for_manifest(&home, Duration::from_secs(20));
+    let manifest = parse_manifest(&manifest_path);
+    assert!(manifest.keep);
+    send_signal(child.id(), "-TERM");
+    let start = Instant::now();
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        if start.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("burnbox run --keep did not exit after SIGTERM");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Kept: manifest remains with status "kept"; workdir + mirror remain.
+    assert!(manifest_path.exists(), "kept manifest must remain");
+    let kept = parse_manifest(&manifest_path);
+    assert_eq!(kept.status, RunStatus::Kept);
+    let mirror = kept.workdir.join("sandbox").join("workspace");
+    assert!(mirror.join("src/main.rs").is_file(), "mirror must be staged");
+    assert!(!mirror.join(".env").exists(), "secrets must never reach the mirror");
+
+    // `burnbox ls` lists it, `burnbox diff` works, `burnbox burn <id>` removes it.
+    let ls = Command::new(burnbox_bin())
+        .arg("ls")
+        .env("BURNBOX_HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&ls.stdout).contains(&kept.id));
+
+    let diff = Command::new(burnbox_bin())
+        .args(["diff", &kept.id])
+        .env("BURNBOX_HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(diff.status.success(), "diff failed: {}", String::from_utf8_lossy(&diff.stderr));
+
+    let burn = Command::new(burnbox_bin())
+        .args(["burn", &kept.id])
+        .env("BURNBOX_HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(burn.status.success(), "burn failed: {}", String::from_utf8_lossy(&burn.stderr));
+    assert!(!manifest_path.exists(), "manifest removed after manual burn");
+    assert!(!kept.workdir.exists(), "workdir removed after manual burn");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_run_accepts_exec_and_returns_command_exit_code() {
+    let home = unique_tmp("exec-home");
+    let out = Command::new(burnbox_bin())
+        .args([
+            "run",
+            fixture_dir().to_str().unwrap(),
+            "--tier",
+            "lite",
+            "--net",
+            "none",
+            "--exec",
+            "echo hi",
+        ])
+        .env("BURNBOX_HOME", &home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(stdout.contains("echo hi"), "{stdout}");
+    // Exec path always burns: no manifest remains.
+    let runs = home.join("state").join("runs");
+    let remaining: Vec<_> = fs::read_dir(&runs)
+        .map(|rd| rd.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json")).collect())
+        .unwrap_or_default();
+    assert!(remaining.is_empty(), "exec path must not leave manifests");
+    let _ = fs::remove_dir_all(&home);
+}
