@@ -1,0 +1,143 @@
+# Burnbox Architecture
+
+> Phase 1 shipped architecture. Phase 2/3 items are marked as such. The guiding
+> rule from day 1: **one hypervisor-neutral lifecycle, many drivers — never fork
+> the VMM state machine per host OS.**
+
+## 1. Workspace layout
+
+```text
+burnbox/
+├── Cargo.toml                  # workspace; zero external crates (std-only)
+├── Makefile                    # build, test, lint, release, smoke
+├── crates/
+│   ├── burnbox-core/           # shared types, config, profiles, router, offline primitives
+│   │   ├── config.rs           # burnbox.toml loader (TOML subset) + built-in defaults
+│   │   ├── profiles.rs         # web, api, android, macos, interview, agent presets
+│   │   ├── router.rs           # target detection → tier + profile (overridable)
+│   │   ├── types.rs            # SandboxSpec, AuditReport, RunManifest, BackendCaps, Tier, …
+│   │   └── util.rs             # SHA-256, JSON, POSIX ustar tar, CSPRNG tokens, sizes, atomic writes
+│   ├── burnbox-safety/         # the zero-trust boundary
+│   │   ├── sanitizer.rs        # one-way secret-stripping tar stream + .git/config scrubber
+│   │   ├── env.rs              # strict host env allowlist
+│   │   ├── safefs.rs           # symlink-fenced remove_under()
+│   │   ├── audit.rs            # PASS/WARN/FAIL pre-flight evaluator
+│   │   └── pull.rs             # SHA-256 diff, baseline conflict check, backup, undo
+│   ├── burnbox-net/            # userspace networking & capability egress
+│   │   ├── egress.rs           # HTTP/CONNECT proxy: token, CIDR/DNS-rebind block, GET vs upload
+│   │   ├── portmap.rs          # host 127.0.0.1 auto-proxy + busy-port fallback
+│   │   └── portwatch.rs        # /proc/net/tcp{,6} listener parser + polling watcher
+│   ├── burnbox-backend/        # hypervisor-neutral trait + Phase 1 drivers
+│   │   ├── traits.rs           # HypervisorBackend trait + InstanceHandle + BackendCaps
+│   │   ├── mock.rs             # deterministic in-memory backend (dry-run & tests)
+│   │   ├── seatbelt.rs         # Tier 1 macOS deny-first .sb profile engine (+ Linux bwrap)
+│   │   └── tart.rs             # Tier 2/3 Tart CLI driver (clone/run/ip/exec/stop/delete)
+│   └── burnbox-cli/            # package; produces the single static `burnbox` binary (`[[bin]] name = "burnbox"`)
+│       ├── cli.rs              # dependency-free argument parser
+│       ├── run.rs              # lifecycle orchestrator + signal traps + cleanup guard
+│       ├── state.rs            # PID-locked manifests + orphan reaper
+│       ├── doctor.rs           # environment diagnostics
+│       ├── ui.rs               # colored receipt, port lines, NO_COLOR-aware
+│       └── workdirs.rs         # mirror/baseline helpers
+├── docs/
+├── tests/
+│   ├── fixtures/dirty-repo/    # synthetic secrets, escaping symlink, PAT in .git/config
+│   └── integration_lifecycle.rs
+└── .github/workflows/ci.yml    # clippy, test, release build on macOS arm64 + Linux
+```
+
+## 2. Why std-only?
+
+The build intentionally has **zero external crate dependencies** and **zero CGO**.
+That gives fully offline, reproducible builds and a small, auditable dependency
+surface (SHA-256, CSPRNG, JSON, and POSIX ustar tar are implemented in
+`burnbox-core::util`, all covered by unit tests against known vectors). The
+`HypervisorBackend` trait means a future embedded VMM (`libkrun`, `rust-vmm`)
+drops in without touching the CLI, state, audit, or router.
+
+## 3. Data flow of `burnbox run`
+
+```text
+target repo
+   │
+   ▼  burnbox-core::router         (signals → tier + profile; CLI overrides win)
+SandboxSpec
+   │
+   ▼  burnbox-safety::sanitizer    (strip secrets, scrub .git/config, drop escapes → tar)
+sanitized tar + SanitizeReport
+   │
+   ▼  burnbox-safety::audit        (evaluate PASS/WARN/FAIL against BackendCaps + prereqs)
+AuditReport ──► printed receipt; FAIL ⇒ refuse to boot (fail closed)
+   │
+   ▼  burnbox-backend::HypervisorBackend
+create_instance → start → sync_in(tar) → [exec | watch ports] → stop → destroy
+                                         │
+                                         ▼  burnbox-net
+                 egress proxy (127.0.0.1:0, per-run token) + localhost port auto-proxy
+                                         │
+                                         ▼  burnbox-cli::state
+                 PID-locked manifest + signal traps + Drop guard + `burnbox gc` reaper
+```
+
+## 4. The `HypervisorBackend` trait
+
+```rust
+pub trait HypervisorBackend: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn caps(&self) -> BackendCaps;
+    fn check_prereqs(&self, spec: &SandboxSpec, config: &Config) -> PrereqReport;
+    fn create_instance(&self, spec: &SandboxSpec, config: &Config) -> Result<InstanceHandle, String>;
+    fn start(&self, handle: &InstanceHandle, spec: &SandboxSpec) -> Result<GuestTransport, String>;
+    fn sync_in(&self, handle: &InstanceHandle, tar_bytes: &[u8]) -> Result<(), String>;
+    fn exec(&self, handle: &InstanceHandle, cmd: &str, env: &[(String, String)], cwd: &str) -> Result<ExecResult, String>;
+    fn bridge_port(&self, handle: &InstanceHandle, guest_port: u16, host_stream: TcpStream) -> Result<(), String>;
+    fn pause_snapshot(&self, handle: &InstanceHandle, path: &Path) -> Result<SnapshotMeta, String>;
+    fn restore_snapshot(&self, snap: &SnapshotMeta, new_id: &str) -> Result<InstanceHandle, String>;
+    fn stop(&self, handle: &InstanceHandle) -> Result<(), String>;
+    fn destroy(&self, handle: &InstanceHandle) -> Result<(), String>;
+}
+```
+
+`BackendCaps` advertises `gpu`, `balloon`, `snapshots`, `nested_virt`, `gui`,
+`clipboard`, `auto_localhost`, `kernel_isolation`. The router and audit read
+`caps()` to degrade gracefully with **one clear sentence** instead of a cryptic
+crash. No backend duplicates lifecycle logic; they only implement these methods.
+
+### Backend matrix
+
+| Driver | Tier | Kernel isolation | Auto-localhost | Snapshots | Notes |
+| :--- | :--- | :---: | :---: | :---: | :--- |
+| `mock` | any | n/a | n/a | in-memory | deterministic; `--dry-run` and lifecycle tests |
+| `seatbelt` | `lite` | no | n/a (Tier 1 is offline) | workspace tar | macOS `sandbox-exec` deny-first `.sb`; Linux `bwrap --unshare-net` |
+| `tart` | `linux` / `macos` | **yes** | yes | APFS CoW clone | drives the Tart CLI; protected base images |
+| `libkrun` | `linux` | yes | yes | yes | **Phase 2** — embedded VMM, `virtio-balloon`, `virtio-gpu`/Venus |
+| `bwrap` (native) | `lite` | no | n/a | no | Tier 1 Linux is handled inside `seatbelt.rs` today |
+
+## 5. Security invariants (enforced in code, checked by `audit`)
+
+1. **No host `$HOME` mount** — files cross only as a sanitized tar stream.
+2. **Secret stripping is complete and reported** — every skipped path carries a reason.
+3. **Env is allowlisted** — sensitive names refused even via explicit `--env`.
+4. **Egress is capability-scoped** — per-run CSPRNG token (32 bytes from `/dev/urandom`, fail-closed, no weak fallback), blocked CIDRs (IPv4-mapped `::ffff:` addresses unwrapped before matching), resolve-once DNS validation, GET-only unless `--allow-upload`.
+5. **Host bind is loopback** unless `--expose-lan`.
+6. **Host-side resource ceilings** — vCPU / RAM / sparse disk validated before boot.
+7. **Fail closed** — any FAIL check refuses the boot.
+8. **Auto-burn** — PID-locked manifest + signal traps + Drop guard + reaper.
+
+## 6. State, signals, and the reaper
+
+- Manifests live at `~/.burnbox/state/runs/<run-id>.json` (PID-locked; written atomically).
+- `run.rs` installs `SIGINT`/`SIGTERM`/`SIGHUP` handlers that set an atomic flag; the
+  wait loop notices and runs cleanup, and a `CleanupGuard` `Drop` impl is the backstop.
+- Non-`--keep` runs stop + destroy the sandbox and remove the manifest + workdir.
+- `burnbox gc` reaps manifests whose PID is dead and removes stale run dirs, **never**
+  touching base images.
+
+## 7. Phase 2/3 roadmap (not in this build)
+
+- Embed `libkrun`/`krunkit` as an in-process VMM (`crates/burnbox-backend/src/libkrun.rs`),
+  with `virtio-balloon` elastic RAM and `--gpu` via Venus/MoltenVK.
+- A minimal static `burnbox-init` (musl) speaking RPC over `virtio-vsock` (à la `vminitd`).
+- Copy-on-write delta checkpoints + instant `fork` (`DeltaBox` `DeltaFS`/`DeltaCR`).
+- Native Linux KVM backend and unprivileged `bwrap` Tier 2.
+- MCP server (`burnbox mcp`) exposing sandbox tools to coding agents.

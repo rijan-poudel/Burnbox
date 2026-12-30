@@ -1,0 +1,507 @@
+//! `burnbox` — zero-trust ephemeral sandboxes for untrusted repos, build
+//! scripts, and AI agents.
+
+mod cli;
+mod doctor;
+mod run;
+mod state;
+mod ui;
+mod workdirs;
+
+use burnbox_core::types::{RunManifest, RunStatus};
+use burnbox_core::util::{burnbox_home, format_bytes};
+use burnbox_core::Config;
+use burnbox_safety::pull::{compute_diff, pull_changes, render_diff, undo};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn main() -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.iter().any(|a| a == "--version" || a == "-V" || a == "version") {
+        println!("burnbox {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    let command = match cli::parse(&argv) {
+        Ok(c) => c,
+        Err(e) => {
+            ui::err_line(&e);
+            return ExitCode::from(2);
+        }
+    };
+    let code = match command {
+        cli::Command::Help => {
+            print!("{}", cli::HELP_TEXT);
+            0
+        }
+        cli::Command::Run(args) => run::cmd_run(&args),
+        cli::Command::Audit(args) => run::cmd_audit(&args),
+        cli::Command::Init(args) => cmd_init(&args),
+        cli::Command::Doctor => doctor::run(),
+        cli::Command::Ls => cmd_ls(),
+        cli::Command::Ports(id) => cmd_ports(id.as_deref()),
+        cli::Command::Diff(id) => cmd_diff(id.as_deref()),
+        cli::Command::Pull(args) => cmd_pull(&args),
+        cli::Command::Undo(id) => cmd_undo(id.as_deref()),
+        cli::Command::Burn(args) => cmd_burn(&args),
+        cli::Command::Gc => cmd_gc(),
+    };
+    ExitCode::from(code as u8)
+}
+
+fn cmd_init(args: &cli::InitArgs) -> i32 {
+    let config = Config::load().unwrap_or_else(|_| Config::builtin());
+    let tier = args.tier.clone().unwrap_or_else(|| "linux".into());
+    let want_linux = tier == "linux" || tier == "all";
+    let want_macos = tier == "macos" || tier == "all";
+
+    println!("{}", ui::bold("burnbox init — one-time base image setup"));
+    println!("  This never runs sudo and never installs packages for you.");
+    println!();
+
+    if want_linux {
+        println!(
+            "  {} base image: {}  (~150 MB–1.5 GB, tiny Linux microVM)",
+            ui::bold("Tier 2 Linux"),
+            config.images.linux_base
+        );
+        println!(
+            "  {}",
+            ui::dim("  download + clone once; `burnbox run --tier linux` reuses it")
+        );
+    }
+    if want_macos {
+        println!(
+            "  {} base image: {}  (~20 GB download, ~25 GB disk)",
+            ui::bold("Tier 3 macOS"),
+            config.images.macos_base
+        );
+        println!(
+            "  {}",
+            ui::dim("  only downloaded because you asked for --tier macos/all")
+        );
+    }
+
+    let tart_available = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .any(|d| Path::new(d).join("tart").is_file());
+    if !tart_available {
+        println!();
+        println!("  {} Tart is not installed on this host.", ui::yellow("!"));
+        println!("  Run this exact command yourself (Burnbox will not run brew for you):");
+        println!("      {}", ui::cyan("brew install cirruslabs/cli/tart"));
+        println!("  Then re-run: {}", ui::cyan(&format!("burnbox init --tier {tier}")));
+        // On Linux there is no Tart; Tier 1 offline works today.
+        if !cfg!(target_os = "macos") {
+            println!();
+            println!(
+                "  {} On Linux you can already run offline Tier 1: {}",
+                ui::dim("hint:"),
+                ui::cyan("burnbox run . --tier lite --net none")
+            );
+        }
+        return 1;
+    }
+
+    println!();
+    let mut commands: Vec<(String, Vec<String>)> = Vec::new();
+    if want_linux {
+        commands.push((
+            "tart".into(),
+            vec![
+                "clone".into(),
+                config.images.linux_base.clone(),
+                "burnbox-base-linux".into(),
+            ],
+        ));
+    }
+    if want_macos {
+        commands.push((
+            "tart".into(),
+            vec![
+                "clone".into(),
+                config.images.macos_base.clone(),
+                "burnbox-base-macos".into(),
+            ],
+        ));
+    }
+    if !args.confirm {
+        println!("  {} The following commands will run:", ui::bold("Plan"));
+        for (prog, a) in &commands {
+            println!("      {} {}", prog, a.join(" "));
+        }
+        println!();
+        println!("  Re-run with {} to execute them.", ui::cyan("--yes"));
+        return 0;
+    }
+    let mut rc = 0;
+    for (prog, a) in &commands {
+        let arg_refs: Vec<&str> = a.iter().map(String::as_str).collect();
+        println!("  {} {} {}", ui::dim("$"), prog, a.join(" "));
+        match std::process::Command::new(prog).args(&arg_refs).status() {
+            Ok(s) if s.success() => ui::ok_line("done"),
+            Ok(s) => {
+                ui::err_line(&format!("{prog} exited with {s}"));
+                rc = 1;
+            }
+            Err(e) => {
+                ui::err_line(&format!("launch {prog}: {e}"));
+                rc = 1;
+            }
+        }
+    }
+    rc
+}
+
+fn cmd_ls() -> i32 {
+    let manifests = match state::list_manifests() {
+        Ok(m) => m,
+        Err(e) => {
+            ui::err_line(&e);
+            return 1;
+        }
+    };
+    println!("{}", ui::bold("Sandboxes"));
+    if manifests.is_empty() {
+        println!("  (none) — start one with `burnbox run <target>`");
+    } else {
+        println!(
+            "  {:<28} {:<8} {:<8} {:<6} {:<8} {:<8} TARGET",
+            "RUN ID", "STATUS", "TIER", "PID", "ALIVE", "DISK"
+        );
+        for m in &manifests {
+            let alive = m.status == RunStatus::Running && state::pid_alive(m.pid);
+            let disk = dir_size(&m.workdir);
+            println!(
+                "  {:<28} {:<8} {:<8} {:<6} {:<8} {:<8} {}",
+                m.id,
+                m.status.to_string(),
+                m.tier.as_str(),
+                m.pid,
+                if alive { "yes" } else { "no" },
+                format_bytes(disk),
+                m.target.display()
+            );
+        }
+    }
+    println!();
+    println!("{}", ui::bold("Base images & disk"));
+    let config = Config::load().unwrap_or_else(|_| Config::builtin());
+    println!("  linux base: {}", config.images.linux_base);
+    println!("  macos base: {}", config.images.macos_base);
+    if let Ok(home) = burnbox_home() {
+        let runs = home.join("state").join("runs");
+        let backups = home.join("backups");
+        println!(
+            "  state: {}   backups: {}   home: {}",
+            format_bytes(dir_size(&runs)),
+            format_bytes(dir_size(&backups)),
+            home.display()
+        );
+    }
+    if std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .any(|d| Path::new(d).join("tart").is_file())
+    {
+        if let Ok(out) = std::process::Command::new("tart").args(["list", "-q"]).output() {
+            let list = String::from_utf8_lossy(&out.stdout);
+            let vms: Vec<&str> = list.lines().filter(|l| !l.trim().is_empty()).collect();
+            if !vms.is_empty() {
+                println!("  tart VMs: {}", vms.join(", "));
+            }
+        }
+    }
+    0
+}
+
+fn cmd_ports(id: Option<&str>) -> i32 {
+    let m = match state::resolve_manifest(id) {
+        Ok(m) => m,
+        Err(e) => {
+            ui::err_line(&e);
+            return 1;
+        }
+    };
+    println!("{} {}", ui::bold("Forwarded ports for"), m.id);
+    if m.forwarded_ports.is_empty() {
+        println!("  (none yet — ports appear as listeners are detected)");
+        return 0;
+    }
+    for (guest, addr) in &m.forwarded_ports {
+        let url = if addr.ip().to_string() == "127.0.0.1" || addr.ip().to_string() == "::1" {
+            format!("http://localhost:{}", addr.port())
+        } else {
+            format!("http://{}:{}", addr.ip(), addr.port())
+        };
+        println!("  {}  (guest :{})", ui::cyan(&url), guest);
+    }
+    0
+}
+
+fn cmd_diff(id: Option<&str>) -> i32 {
+    let m = match state::resolve_manifest(id) {
+        Ok(m) => m,
+        Err(e) => {
+            ui::err_line(&e);
+            return 1;
+        }
+    };
+    let mirror = workdirs::mirror_dir(&m.workdir);
+    if !mirror.is_dir() {
+        ui::err_line(&format!(
+            "no workspace mirror at {} (was this run kept? try --keep)",
+            mirror.display()
+        ));
+        return 1;
+    }
+    let guest_root = pulled_snapshot(&m).unwrap_or(mirror);
+    match compute_diff(&m.target, &guest_root) {
+        Ok(changes) => {
+            print!("{}", render_diff(&changes));
+            if changes.is_empty() {
+                println!("(no changes inside the sandbox)");
+            }
+            0
+        }
+        Err(e) => {
+            ui::err_line(&e);
+            1
+        }
+    }
+}
+
+fn cmd_pull(args: &cli::PullArgs) -> i32 {
+    let m = match state::resolve_manifest(args.run_id.as_deref()) {
+        Ok(m) => m,
+        Err(e) => {
+            ui::err_line(&e);
+            return 1;
+        }
+    };
+    let mirror = workdirs::mirror_dir(&m.workdir);
+    if !mirror.is_dir() {
+        ui::err_line(&format!(
+            "no workspace mirror at {} — nothing to pull",
+            mirror.display()
+        ));
+        return 1;
+    }
+    let baseline = workdirs::load_baseline(&m.workdir);
+    let backups = match state::backups_dir() {
+        Ok(b) => b,
+        Err(e) => {
+            ui::err_line(&e);
+            return 1;
+        }
+    };
+    // Prefer a pulled copy stored via `burnbox diff`/exec tar path if present.
+    let guest_root = if let Some(extracted) = pulled_snapshot(&m) {
+        extracted
+    } else {
+        mirror.clone()
+    };
+    match pull_changes(
+        &m.target,
+        &guest_root,
+        &baseline,
+        args.subpath.as_deref(),
+        args.force,
+        &backups,
+        &m.id,
+    ) {
+        Ok(report) => {
+            if report.applied.is_empty() {
+                println!("(nothing to pull)");
+            } else {
+                ui::ok_line(&format!("pulled {} files into {}", report.applied.len(), m.target.display()));
+                for f in &report.applied {
+                    println!("  + {f}");
+                }
+                if !report.backed_up.is_empty() {
+                    println!(
+                        "  {} overwritten host files backed up ({}); undo with `burnbox undo {}`",
+                        ui::dim("backup:"),
+                        report.backed_up.len(),
+                        m.id
+                    );
+                }
+            }
+            if let Some(snap) = pulled_snapshot(&m) {
+                let _ = fs::remove_dir_all(snap);
+            }
+            0
+        }
+        Err(e) => {
+            ui::err_line(&e);
+            1
+        }
+    }
+}
+
+/// Checks for a newer guest-exported snapshot under `state/runs/<id>/pulled/`.
+fn pulled_snapshot(m: &RunManifest) -> Option<PathBuf> {
+    let dir = m.workdir.join("pulled");
+    if dir.is_dir() {
+        Some(dir)
+    } else {
+        None
+    }
+}
+
+fn cmd_undo(id: Option<&str>) -> i32 {
+    let m = match state::resolve_manifest(id) {
+        Ok(m) => m,
+        Err(e) => {
+            ui::err_line(&e);
+            return 1;
+        }
+    };
+    let backups = match state::backups_dir() {
+        Ok(b) => b,
+        Err(e) => {
+            ui::err_line(&e);
+            return 1;
+        }
+    };
+    match undo(&m.id, &backups, &m.target) {
+        Ok(restored) => {
+            ui::ok_line(&format!("undid last pull on {} ({} files restored, added files removed)", m.target.display(), restored.len()));
+            for f in &restored {
+                println!("  ↺ {f}");
+            }
+            0
+        }
+        Err(e) => {
+            ui::err_line(&e);
+            1
+        }
+    }
+}
+
+fn cmd_burn(args: &cli::BurnArgs) -> i32 {
+    let targets: Vec<RunManifest> = if args.all {
+        match state::list_manifests() {
+            Ok(m) => m,
+            Err(e) => {
+                ui::err_line(&e);
+                return 1;
+            }
+        }
+    } else if let Some(id) = &args.run_id {
+        match state::resolve_manifest(Some(id)) {
+            Ok(m) => vec![m],
+            Err(e) => {
+                ui::err_line(&e);
+                return 1;
+            }
+        }
+    } else {
+        ui::err_line("specify a RUN_ID or --all");
+        return 2;
+    };
+    if targets.is_empty() {
+        println!("(nothing to burn)");
+        return 0;
+    }
+    let mut rc = 0;
+    for m in &targets {
+        if m.status == RunStatus::Running && state::pid_alive(m.pid) && !args.all {
+            ui::warn_line(&format!(
+                "{} is still running (pid {}); stop it first or wait for auto-burn",
+                m.id, m.pid
+            ));
+            rc = 1;
+            continue;
+        }
+        // Never delete base images: only the per-run workdir under state/runs.
+        let runs_root = match state::state_dir() {
+            Ok(r) => r,
+            Err(e) => {
+                ui::err_line(&e);
+                return 1;
+            }
+        };
+        if m.tier.backend_id() == "tart" && m.backend == "tart" {
+            let vm = format!("burnbox-{}", m.id);
+            if burnbox_backend::is_protected_base(&vm, &Config::builtin()) {
+                ui::warn_line(&format!("refusing to delete protected base image '{vm}'"));
+                rc = 1;
+                continue;
+            }
+            if std::env::var("PATH")
+                .unwrap_or_default()
+                .split(':')
+                .any(|d| Path::new(d).join("tart").is_file())
+            {
+                let _ = std::process::Command::new("tart")
+                    .args(["stop", &vm])
+                    .status();
+                let _ = std::process::Command::new("tart")
+                    .args(["delete", &vm])
+                    .status();
+            }
+        }
+        if m.workdir.starts_with(&runs_root) && m.workdir != runs_root {
+            if let Err(e) = burnbox_safety::safefs::remove_under(&runs_root, &m.workdir) {
+                ui::warn_line(&format!("{}: {e}", m.workdir.display()));
+                rc = 1;
+            }
+        }
+        if let Ok(p) = state::manifest_path(&m.id) {
+            let _ = fs::remove_file(p);
+        }
+        ui::ok_line(&format!("burned {} (base images untouched)", m.id));
+    }
+    rc
+}
+
+fn cmd_gc() -> i32 {
+    let report = match state::reap() {
+        Ok(r) => r,
+        Err(e) => {
+            ui::err_line(&e);
+            return 1;
+        }
+    };
+    let stale = state::reap_stale_dirs();
+    println!("{}", ui::bold("burnbox gc — orphan reaper"));
+    for id in &report.reaped {
+        println!("  {} reaped dead sandbox {}", ui::green("✓"), id);
+    }
+    for id in &report.skipped_live {
+        println!("  {} skipped live sandbox {}", ui::dim("·"), id);
+    }
+    for id in &stale {
+        println!("  {} removed stale run dir {}", ui::green("✓"), id);
+    }
+    for e in &report.errors {
+        ui::warn_line(e);
+    }
+    if report.reaped.is_empty() && stale.is_empty() {
+        println!("  (no orphaned sandboxes)");
+    }
+    0
+}
+
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.is_dir() {
+                    stack.push(p);
+                } else if meta.is_file() {
+                    total += meta.len();
+                }
+            }
+        }
+    }
+    total
+}

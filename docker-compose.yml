@@ -1,0 +1,22 @@
+services:
+  burnbox:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: burnbox:latest
+    # Run the CLI with a target mounted read-only (the sanitizer only needs to
+    # read the repo; sandbox state lives in BURNBOX_HOME).
+    volumes:
+      - .:/work:ro
+    working_dir: /work
+    # Override the command: `docker compose run --rm burnbox audit /work`
+    command: ["audit", "/work"]
+    # The container only needs a home for run manifests; nothing privileged.
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
+      - /home/burnbox/.burnbox:size=64m
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL

@@ -1,0 +1,14 @@
+[core]
+	repositoryformatversion = 0
+	filemode = true
+	bare = false
+	logallrefupdates = true
+[remote "origin"]
+	url = https://fixtureuser:ghp_fakePATfixture0000000000000000000000@github.com/example/dirty-repo.git
+	fetch = +refs/heads/*:refs/remotes/origin/*
+[url "https://example.com/"]
+	insteadOf = git@example.com:
+[http "https://internal.example.com"]
+	extraheader = AUTHORIZATION: basic Y2ktZmFrZTpmYWtlcGFzcw==
+[includeIf "gitdir:/Users/someone/work/"]
+	path = ~/.gitconfig-work

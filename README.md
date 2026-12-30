@@ -1,1 +1,235 @@
 # Burnbox
+
+**Zero-trust, ephemeral sandboxes for untrusted repos, take-home tests, build scripts, and AI coding agents.**
+One command strips your secrets, refuses to mount your `$HOME`, blocks your LAN, proves it with a PASS/WARN/FAIL security receipt, and burns the sandbox on exit.
+Pure Rust, zero external crates, zero `sudo` — runs on macOS Apple Silicon and Linux.
+
+```bash
+# Try it in one command (no local Rust setup — builds the tiny image, audits this repo)
+docker build -t burnbox . && docker run --rm -v "$PWD:/work:ro" burnbox audit /work
+```
+
+```bash
+# Install locally (builds from source, std-only, offline)
+curl -fsSL https://raw.githubusercontent.com/rijan-poudel/Burnbox/main/install.sh | sh
+
+# …or build it yourself
+cargo build --release -p burnbox-cli --bin burnbox && ./target/release/burnbox --help
+```
+
+```bash
+burnbox run ./sketchy-takehome --profile interview   # strictest lockdown, auto-burn
+burnbox run ./webapp --open                          # tiny Linux VM, auto-forwards :5173 → localhost
+burnbox run ./my-agent --profile agent --exec "rm -rf /"   # agent-proof; host is untouched
+burnbox audit ./dirty-repo                           # PASS/WARN/FAIL proof before you run anything
+```
+
+---
+
+## `burnbox audit tests/fixtures/dirty-repo` — real output
+
+```text
+burnbox run — /home/user/Burnbox/tests/fixtures/dirty-repo
+  route: tier=linux (Tier 2 Linux microVM (separate kernel)) profile=web net=allowlist target is a directory
+  signals: package.json; vite.config.*
+  envelope: 4 vCPU / 4G RAM / 20G disk / host bind 127.0.0.1
+  backend: backend=tart
+  sync: 14 files, 12800 bytes in sanitized tar
+
+Burnbox Pre-flight Audit Receipt
+[PASS] $HOME                    NOT MOUNTED (one-way tar sync only)
+[PASS] Secret stripping         14 paths stripped, 1 files scrubbed, 14 files synced
+[PASS] Env allowlist            1 safe vars, 2 sensitive vars blocked
+[PASS] Egress                   READ-ONLY ALLOWLIST (15 domains) + LAN/METADATA BLOCKED
+[PASS] Host bind                127.0.0.1 only (no Local Network prompt)
+[PASS] Envelope                 4 vCPU / 4G RAM / 20G sparse disk (host-enforced)
+[PASS] Auto-burn                ARMED (PID-locked + signal traps + reaper)
+[PASS] Clipboard                OFF
+[FAIL] Backend                  tart [separate-kernel, gpu, snapshots, auto-localhost] — MISSING: tart (macOS Virtualization.framework)
+[FAIL] VERDICT                  refusing to boot (fail closed)
+
+Skipped secrets
+  14 secret/sensitive paths stripped before sync:
+  - .aws                                     host credential directory
+  - .env                                     secret file
+  - .env.local                               environment secret file
+  - .git/hooks                               git hooks (code execution on host)
+  - .npmrc                                   secret file
+  - .ssh                                     host credential directory
+  - credentials.json                         secret file
+  - escape-link                              dangling or escaping symlink
+  - firebase-serviceAccount.json             service account credentials
+  - id_ed25519.pub                           SSH private key
+  - id_rsa                                   SSH private key
+  - local.properties                         secret file
+  - server.pem                               private key / certificate
+  - tls.key                                  private key / certificate
+  scrubbed in place: .git/config
+```
+
+Every isolation invariant passed; the run **refuses to boot** here only because this
+machine is Linux without Tart — that is the fail-closed contract, not an error.
+On Apple Silicon with Tart (or with the mock backend: `BURNBOX_USE_MOCK=1 burnbox audit tests/fixtures/dirty-repo`)
+the Backend line is `[PASS]` too.
+
+---
+
+## Docker
+
+```bash
+# Build the image (tiny runtime, `burnbox` on PATH, ENTRYPOINT ["burnbox"])
+docker build -t burnbox .
+
+# Use it — mount any repo read-only and audit it
+docker run --rm -v "$PWD:/work:ro" burnbox audit /work
+docker run --rm -v "$PWD:/work:ro" burnbox run /work --dry-run
+docker run --rm burnbox --help
+
+# Or with compose (audits the current directory out of the box)
+docker compose run --rm burnbox
+```
+
+One-liner from a fresh clone: `docker build -t burnbox . && docker run --rm -v "$PWD:/work:ro" burnbox audit /work`.
+
+The `docker-compose.yml` runs the container read-only, drops all capabilities, and
+keeps run state in tmpfs. The image never installs anything at runtime and never
+runs `sudo`.
+
+## Install
+
+```bash
+# One-liner: clones, builds with Cargo (std-only), installs to ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/rijan-poudel/Burnbox/main/install.sh | sh
+
+# Options
+BURNBOX_PREFIX=/usr/local/bin sh install.sh   # custom install dir
+BURNBOX_REPO=file:///path/to/Burnbox sh install.sh  # build from a local clone
+```
+
+The installer is honest by design: it **never runs `sudo`** and **never silently
+installs packages**. If `cargo` or `git` is missing it stops and tells you what to
+install. Requires Rust 1.88+.
+
+> Note: `install.sh` is included in this repository and works from any clone
+> (`sh install.sh` or `BURNBOX_REPO=file:///path/to/clone sh install.sh`). The
+> `raw.githubusercontent.com` URL only resolves once this branch is merged to
+> `main` and the repository is public — until then use the local-clone form or
+> `cargo build --release` above.
+
+---
+
+## Why Burnbox
+
+Running `npm install` from a stranger's repo, opening a take-home test, double-clicking a random `.dmg`, or letting an AI agent run autonomous commands are all the same problem: **untrusted code on your machine.**
+
+Burnbox wraps any target in a disposable sandbox, proves it with a security receipt, and burns it on exit:
+
+| Threat | Burnbox's answer |
+| :--- | :--- |
+| Repo ships `.env`, `id_rsa`, `.aws/credentials`, a `.npmrc` token, a malicious `.git/hooks/pre-commit` | **One-way sanitizer** strips them (and scrubs `.git/config` PATs) before a single byte crosses the boundary |
+| Installer / take-home reads `~/.ssh`, `~/.aws`, browser profiles | **Zero host `$HOME` mounts ever**; Tier 1 Seatbelt denies them explicitly; Tier 2/3 get a fresh VM |
+| Build script exfiltrates your code to an allowlisted endpoint | **Capability-scoped egress proxy**: read-only domains can only `GET`/`HEAD`; uploads need `--allow-upload <domain>` |
+| Script scans your LAN, hits `169.254.169.254`, or rebinds DNS to `127.0.0.1` | **Always-blocked CIDRs** (incl. IPv4-mapped `::ffff:` forms) + resolve-once-and-dial-validated-IP DNS-rebinding defense |
+| Agent runs `rm -rf /` | It's inside the sandbox; `burnbox diff` shows the damage, `burnbox undo` rolls back |
+| Crash / Ctrl-C leaves VM running and RAM held | **PID-locked manifests + signal traps + `burnbox gc` reaper**; non-`--keep` sandboxes always stop and delete |
+
+---
+
+## Commands
+
+```text
+burnbox run [target]                    Auto-route tier, audit, boot, auto-localhost, burn on exit
+  --tier auto|lite|linux|macos          Override auto-detected tier
+  --profile web|api|android|macos|interview|agent
+  --net allowlist|nat|none              Default: allowlist (LAN/loopback/metadata always blocked)
+  --allow <domain>                      Allow additional read-only (GET/HEAD) domain
+  --allow-upload <domain>               Allow POST/PUT/PATCH/DELETE to a specific domain
+  --gpu                                 Request virtio-gpu/Venus acceleration (Tier 2)
+  --clipboard off|on                    Default: off
+  -p, --port <port>                     Pre-forward a specific guest port
+  --open                                Open host browser once a web port responds
+  --max-mem 4G --max-cpus 4 --max-disk 20G
+  --keep                                Preserve delta overlay after exit
+  --dry-run                             Print receipt, skipped secrets, and execution plan
+  --exec "<cmd>"                        Run a command and exit (ideal for CI & agents)
+  --env KEY=VAL                         Pass an explicit safe env var
+
+burnbox init [--tier linux|macos|all]   One-time base image setup with disk-size confirmation
+burnbox audit [target]                  Pre-flight PASS/WARN/FAIL security receipt
+burnbox doctor                          Check hardware, Apple Silicon gen, backends, disk, perms
+burnbox ls                              List active/kept sandboxes, base images, disk usage
+burnbox ports [run-id]                  Live forwarded localhost URLs
+burnbox diff [run-id]                   Unified diff of changes made inside the sandbox
+burnbox pull [run-id] [subpath]         Copy reviewed changes back (with lossless backup)
+burnbox undo [run-id]                   Lossless rollback of the last `burnbox pull`
+burnbox burn [run-id | --all]           Stop & delete ephemeral clones (protects base images)
+burnbox gc                              Reap orphaned/crashed sandboxes
+```
+
+---
+
+## Tiers (auto-routed, always overridable)
+
+| Tier | What it is | Isolation | When chosen |
+| :--- | :--- | :--- | :--- |
+| **1 · `lite`** | macOS `sandbox-exec` deny-first profile, or Linux `bwrap --unshare-net` | Process-level (shares host kernel). Fast lane for a single script with `--net none`. | `--fast`, `--tier lite` |
+| **2 · `linux`** | Tart microVM (separate Linux kernel) via `Virtualization.framework` | **Separate kernel.** Default for web/API/Android/agent repos. | `package.json`, `build.gradle`, `pyproject.toml`, `Cargo.toml`, … |
+| **3 · `macos`** | Tart macOS desktop VM clone | **Separate kernel + separate OS.** | `.app`, `.dmg`, `.pkg`, `*.xcodeproj` |
+
+`--tier` / `--profile` always override auto-detection. Explicit overrides are recorded in the receipt's `signals:` line so you always see *why* a tier was chosen.
+
+---
+
+## Security model
+
+- **One-way sync only.** Files cross into the sandbox as a scrubbed POSIX tar stream. No host directory is ever mounted. No host `$HOME`.
+- **Sanitizer** drops secrets (`.env*` except examples, `*.pem`, `*.key`, `id_rsa*`, `.ssh`, `.aws`, `.gnupg`, `.kube`, `.npmrc`, `.pypirc`, `.netrc`, `credentials.json`, `*serviceAccount*.json`, `local.properties`, `.git/hooks`, …), scrubs credential lines from `.git/config`, drops escaping symlinks, and skips noisy dep dirs by default. Every skipped path is reported.
+- **Env allowlist.** Only `TERM`, `LANG`, `TZ`, `NO_COLOR` + explicit `--env KEY=VAL` reach the guest. Anything matching `*TOKEN*`, `*SECRET*`, `*KEY*`, `*PASS*`, `AWS_*`, `DATABASE_URL`, … is refused even if you pass it explicitly.
+- **Capability-scoped egress.** HTTP/CONNECT proxy requires a per-run CSPRNG token (32 bytes from `/dev/urandom`, fail-closed — never a weak fallback). Read-only allowlisted domains allow `GET`/`HEAD` only; mutations need `--allow-upload <domain>`. Private/LAN/loopback/metadata/CGNAT CIDRs are always blocked — including IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`) which is unwrapped before matching. DNS is resolved once inside the proxy with every returned IP validated before dialing (DNS-rebinding defense).
+- **Fail closed.** If any isolation invariant fails (missing backend, bad envelope, unsafe host bind), Burnbox refuses to boot with a clear receipt rather than degrading silently.
+- **Never `sudo`, never silent installs.** When something is missing (e.g. `tart`, `bwrap`), Burnbox prints the exact command for *you* to run.
+- **Host-side resource ceilings.** vCPU, RAM, sparse-disk, and proxy connection caps are enforced on the host — never trusted to guest cgroups alone.
+- **Symlink-fenced deletion** on the host (`remove_under` canonicalizes and blocks `.`, `..`, root itself, and escapes).
+
+---
+
+## Limits & honest truths
+
+- **Proctoring apps.** Burnbox **never** ships anti-VM spoofing. HackerRank's browser-based Secure Mode and Proctor Mode do not block VMs; **HackerRank Desktop App Mode** (employer opt-in) explicitly prevents launching inside a VM. If a recruiter requires Desktop App Mode, ask for a browser test or use a clean dedicated machine. See [docs/PROCTORING.md](docs/PROCTORING.md).
+- **Nested virtualization on Apple Silicon.** `Virtualization.framework` supports nested hardware virtualization only for **Linux ARM64 guests on M4+** — never for macOS guests (`HV_UNSUPPORTED`). That is why Android/KVM workloads route to Tier 2 (`linux`), never Tier 3. See [docs/ANDROID.md](docs/ANDROID.md).
+- **GPU.** `--gpu` requests `virtio-gpu` + Venus/MoltenVK acceleration (Phase 2 embedded backend). With the Phase 1 Tart backend it is a request that must be verified against the base image; Burnbox says so in the receipt instead of pretending.
+- **Tier 1 is process-level.** `lite` shares the host kernel. It is a fast lane for a single script with `--net none`, not a substitute for a separate-kernel VM on untrusted binaries.
+- **Linux hosts, Phase 1.** Tier 1 (`bwrap --unshare-net`, offline) works today. Tier 2/3 via Tart is macOS-only in Phase 1; a native Linux KVM backend is Phase 2.
+- **Docker.** The container gives you the CLI, audit receipt, sanitizer, and `--dry-run` plan anywhere. Real VM boot (Tart) needs macOS on the host, so inside a Linux container the receipt correctly shows `[FAIL] Backend` and refuses to boot — or use the deterministic mock backend (`BURNBOX_USE_MOCK=1`) to explore the lifecycle.
+- **Disk reality.** Default base is a small Linux image (~150 MB–1.5 GB). The ~20 GB macOS desktop base is downloaded **only** when you run `burnbox init --tier macos`.
+
+---
+
+## Architecture & research
+
+Burnbox is built on 2025–2026 systems research: a hypervisor-neutral backend trait (the `NOFire AI/hvi` lesson — never fork the VMM state machine per OS), one-way sanitized sync, capability egress (Anthropic's 2026 containment finding — an allowlisted upload endpoint is an exfiltration path), and a roadmap to copy-on-write delta checkpoints (`DeltaBox`, USENIX ATC '26), in-process minimal VMMs (`Dragonball`, `StratoVirt`), `virtio-balloon` elastic RAM, and on-demand restore (`Cloud Hypervisor` v52).
+
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — crates, data flow, the `HypervisorBackend` trait, backend matrix
+- [docs/RESEARCH.md](docs/RESEARCH.md) — full citations and what Burnbox borrows from each
+- [docs/ANDROID.md](docs/ANDROID.md) — Android builds, KVM emulator, nested-virt reality
+- [docs/PROCTORING.md](docs/PROCTORING.md) — what works, what doesn't, and what Burnbox refuses to do
+
+---
+
+## Development
+
+```bash
+cargo test --workspace                  # unit + integration test suites
+cargo clippy --workspace --all-targets -- -D warnings   # zero warnings
+cargo build --release -p burnbox-cli --bin burnbox
+```
+
+The `run` lifecycle can be exercised end-to-end without a hypervisor via the deterministic in-memory backend:
+
+```bash
+BURNBOX_USE_MOCK=1 burnbox run tests/fixtures/dirty-repo --tier lite --net none --exec "echo hi"
+```
+
+## License
+
+MIT OR Apache-2.0 — see [LICENSE](LICENSE).
