@@ -43,11 +43,11 @@ burnbox run — /home/user/Burnbox/tests/fixtures/dirty-repo
   signals: package.json; vite.config.*
   envelope: 4 vCPU / 4G RAM / 20G disk / host bind 127.0.0.1
   backend: backend=tart
-  sync: 14 files, 12800 bytes in sanitized tar
+  sync: 9 files, 9216 bytes in sanitized tar
 
 Burnbox Pre-flight Audit Receipt
 [PASS] $HOME                    NOT MOUNTED (one-way tar sync only)
-[PASS] Secret stripping         14 paths stripped, 1 files scrubbed, 14 files synced
+[PASS] Secret stripping         13 paths stripped, 0 files scrubbed, 9 files synced
 [PASS] Env allowlist            1 safe vars, 2 sensitive vars blocked
 [PASS] Egress                   READ-ONLY ALLOWLIST (15 domains) + LAN/METADATA BLOCKED
 [PASS] Host bind                127.0.0.1 only (no Local Network prompt)
@@ -58,11 +58,10 @@ Burnbox Pre-flight Audit Receipt
 [FAIL] VERDICT                  refusing to boot (fail closed)
 
 Skipped secrets
-  14 secret/sensitive paths stripped before sync:
+  13 secret/sensitive paths stripped before sync:
   - .aws                                     host credential directory
   - .env                                     secret file
   - .env.local                               environment secret file
-  - .git/hooks                               git hooks (code execution on host)
   - .npmrc                                   secret file
   - .ssh                                     host credential directory
   - credentials.json                         secret file
@@ -73,8 +72,18 @@ Skipped secrets
   - local.properties                         secret file
   - server.pem                               private key / certificate
   - tls.key                                  private key / certificate
-  scrubbed in place: .git/config
+
+Backend fix
+  fix: Tart requires macOS. On Linux, use --tier lite --net none (bwrap), or install QEMU/libkrun in Phase 2.
 ```
+
+A fresh clone has no `tests/fixtures/dirty-repo/.git/` (Git refuses to track nested
+`.git/` directories), so `.git/hooks` is absent and nothing is scrubbed in place.
+`tests/fixtures/make_dirty_repo.sh` materializes the full fixture — including the
+malicious `.git/config` and `hooks/pre-commit` — for the test suite and for anyone
+who wants to see the `.git` handling live. The env counts depend on what your
+shell exports — a macOS laptop with a dev environment will show more blocked
+sensitive vars than this bare container sample.
 
 Every isolation invariant passed; the run **refuses to boot** here only because this
 machine is Linux without Tart — that is the fail-closed contract, not an error.

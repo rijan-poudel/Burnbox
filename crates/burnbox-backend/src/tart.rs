@@ -73,11 +73,61 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// The remote base image configured for a tier.
 fn base_image<'a>(spec: &SandboxSpec, config: &'a Config) -> &'a str {
     match spec.tier {
         Tier::Macos => &config.images.macos_base,
         Tier::Lite | Tier::Linux => &config.images.linux_base,
     }
+}
+
+/// The local alias `burnbox init` clones the base image to. Kept in sync with
+/// `crates/burnbox-cli/src/main.rs` (`cmd_init`).
+pub fn base_alias(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Macos => "burnbox-base-macos",
+        Tier::Lite | Tier::Linux => "burnbox-base-linux",
+    }
+}
+
+/// Tier-specific `burnbox init` invocation used in hints.
+fn init_cmd_for(tier: Tier) -> &'static str {
+    match tier {
+        Tier::Macos => "burnbox init --tier macos",
+        Tier::Lite | Tier::Linux => "burnbox init --tier linux",
+    }
+}
+
+/// Canonical Tart install command for the user to run themselves.
+/// `cirruslabs/cli/tart` no longer exists: `tap_migrations.json` moved `tart`
+/// to `openai/tools`, so hints must never print the old tap.
+pub const TART_INSTALL_CMD: &str = "brew install openai/tools/tart";
+
+/// Local VM names reported by `tart list -q` (empty when the command fails).
+fn local_vms() -> Vec<String> {
+    match run_cmd("tart", &["list", "-q"], None) {
+        Ok(list) => list
+            .lines()
+            .map(|l| l.trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Resolves the local VM name to clone from: prefers the configured remote name
+/// when present, then the `burnbox init` alias (`burnbox-base-linux` /
+/// `burnbox-base-macos`). Returns None when neither exists locally.
+fn resolve_local_base(spec: &SandboxSpec, config: &Config, local: &[String]) -> Option<String> {
+    let remote = base_image(spec, config);
+    if local.iter().any(|v| v == remote) {
+        return Some(remote.to_string());
+    }
+    let alias = base_alias(spec.tier);
+    if local.iter().any(|v| v == alias) {
+        return Some(alias.to_string());
+    }
+    None
 }
 
 #[derive(Debug, Default)]
@@ -121,38 +171,49 @@ impl HypervisorBackend for TartBackend {
         if !find_in_path("tart") {
             return PrereqReport::fail(
                 "tart CLI",
-                "install Tart: brew install cirruslabs/cli/tart  # then: burnbox init --tier linux",
+                format!("install Tart: {TART_INSTALL_CMD} (then: {})", init_cmd_for(spec.tier)),
             );
         }
         let base = base_image(spec, config);
-        match run_cmd("tart", &["list", "-q"], None) {
-            Ok(list) if list.lines().any(|line| line.trim() == base) => {
-                let mut r = PrereqReport::ready();
-                if spec.gpu {
-                    r.warnings.push(
-                        "GPU acceleration requires a Venus-capable Tart/libkrun image; verify with `burnbox doctor`"
-                            .into(),
-                    );
-                }
-                r
+        let alias = base_alias(spec.tier);
+        let local = local_vms();
+        if resolve_local_base(spec, config, &local).is_some() {
+            let mut r = PrereqReport::ready();
+            if spec.gpu {
+                r.warnings.push(
+                    "GPU acceleration requires a Venus-capable Tart/libkrun image; verify with `burnbox doctor`"
+                        .into(),
+                );
             }
-            _ => PrereqReport::fail(
+            r
+        } else {
+            PrereqReport::fail(
                 format!("base image '{base}' not installed"),
                 format!(
-                    "download once with explicit confirmation: tart clone {base} burnbox-base-linux  # or: burnbox init --tier linux"
+                    "download once with explicit confirmation: {} (clones {base} -> {alias})",
+                    init_cmd_for(spec.tier)
                 ),
-            ),
+            )
         }
     }
 
     fn create_instance(&self, spec: &SandboxSpec, config: &Config) -> Result<InstanceHandle, String> {
         let vm = self.vm_name(&spec.id);
-        let base = base_image(spec, config);
         if is_protected_base(&vm, config) {
             return Err("refusing to create instance with protected base-image name".into());
         }
+        // Clone from whichever local name `burnbox init` created (remote name or alias).
+        let local = local_vms();
+        let base = resolve_local_base(spec, config, &local).ok_or_else(|| {
+            format!(
+                "base image '{}' not installed; run: {} (clones it to {})",
+                base_image(spec, config),
+                init_cmd_for(spec.tier),
+                base_alias(spec.tier)
+            )
+        })?;
         fs::create_dir_all(&spec.workdir).map_err(|e| e.to_string())?;
-        run_cmd("tart", &["clone", base, &vm], None)?;
+        run_cmd("tart", &["clone", &base, &vm], None)?;
         let mut meta = BTreeMap::new();
         meta.insert("base_image".into(), base.to_string());
         meta.insert("workspace".into(), "/workspace".into());
@@ -368,5 +429,112 @@ impl HypervisorBackend for TartBackend {
             remove_under(&root, &handle.workdir)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burnbox_core::types::{NetMode, Profile};
+
+    fn spec(tier: Tier) -> SandboxSpec {
+        SandboxSpec {
+            id: "bb-test".into(),
+            target: ".".into(),
+            tier,
+            profile: Profile::Web,
+            net_mode: NetMode::None,
+            allow_domains: vec![],
+            allow_upload_domains: vec![],
+            read_only_domains: vec![],
+            gpu: false,
+            clipboard: false,
+            auto_burn: true,
+            max_mem: "4G".into(),
+            max_cpus: 4,
+            max_disk: "20G".into(),
+            ports: vec![],
+            preferred_web_ports: vec![],
+            poll_interval_ms: 300,
+            keep: false,
+            dry_run: true,
+            open_browser: false,
+            include_deps: false,
+            expose_lan: false,
+            fast: false,
+            env: vec![],
+            exec_cmd: None,
+            host_bind: "127.0.0.1".parse().unwrap(),
+            egress_token: String::new(),
+            workdir: std::env::temp_dir().join("bb-tart-test"),
+            egress_log: std::env::temp_dir().join("bb-tart-test-egress.log"),
+            proxy_addr: None,
+        }
+    }
+
+    #[test]
+    fn base_alias_matches_init_output_and_is_protected() {
+        let cfg = Config::builtin();
+        for tier in [Tier::Linux, Tier::Macos] {
+            let alias = base_alias(tier);
+            assert!(
+                is_protected_base(alias, &cfg),
+                "init alias '{alias}' must be protected from burn/destroy"
+            );
+            assert!(
+                init_cmd_for(tier).contains(tier.as_str()),
+                "init hint for tier {tier} must name that tier"
+            );
+        }
+        assert_eq!(base_alias(Tier::Linux), "burnbox-base-linux");
+        assert_eq!(base_alias(Tier::Macos), "burnbox-base-macos");
+    }
+
+    #[test]
+    fn install_hint_names_the_live_tap_not_the_migrated_one() {
+        assert_eq!(TART_INSTALL_CMD, "brew install openai/tools/tart");
+        assert!(!TART_INSTALL_CMD.contains("cirruslabs/cli"));
+    }
+
+    #[test]
+    fn resolve_local_base_accepts_remote_or_init_alias() {
+        let cfg = Config::builtin();
+        let linux = spec(Tier::Linux);
+        // Nothing installed: None, so prereqs fail closed.
+        assert_eq!(resolve_local_base(&linux, &cfg, &[]), None);
+        // `burnbox init --tier linux` clones to the alias: must resolve.
+        assert_eq!(
+            resolve_local_base(&linux, &cfg, &["burnbox-base-linux".to_string()]),
+            Some("burnbox-base-linux".to_string())
+        );
+        // A user who cloned the remote name directly must also work.
+        assert_eq!(
+            resolve_local_base(&linux, &cfg, std::slice::from_ref(&cfg.images.linux_base)),
+            Some(cfg.images.linux_base.clone())
+        );
+        // Remote name wins when both exist.
+        assert_eq!(
+            resolve_local_base(
+                &linux,
+                &cfg,
+                &[cfg.images.linux_base.clone(), "burnbox-base-linux".to_string()]
+            ),
+            Some(cfg.images.linux_base.clone())
+        );
+        // macOS tier resolves its own alias, not the Linux one.
+        let macos = spec(Tier::Macos);
+        assert_eq!(resolve_local_base(&macos, &cfg, &[]), None);
+        assert_eq!(
+            resolve_local_base(
+                &macos,
+                &cfg,
+                &["burnbox-base-linux".to_string(), "burnbox-base-macos".to_string()]
+            ),
+            Some("burnbox-base-macos".to_string())
+        );
+        assert_eq!(
+            resolve_local_base(&macos, &cfg, &["burnbox-base-linux".to_string()]),
+            None
+        );
     }
 }
