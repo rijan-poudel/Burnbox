@@ -58,24 +58,92 @@ fn unique_tmp(tag: &str) -> PathBuf {
 
 /// Locates and (incrementally) rebuilds the `burnbox` binary beside this
 /// test, so CLI tests never run a stale executable.
+///
+/// Resolution order:
+///   1. `CARGO_BIN_EXE_burnbox` (set by Cargo when the test lives in the
+///      package that defines the binary — no nested cargo needed);
+///   2. `target/<profile>/burnbox` next to this test executable;
+///   3. a nested `cargo build -p burnbox-cli --bin burnbox` writing into the
+///      same target directory (verified via `--target-dir`).
 fn burnbox_bin() -> PathBuf {
-    use std::sync::Once;
-    static BUILD: Once = Once::new();
-    BUILD.call_once(|| {
-        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
-        let status = Command::new(cargo)
-            .args(["build", "-p", "burnbox-cli", "--bin", "burnbox"])
-            .current_dir(&manifest_dir)
-            .status()
-            .expect("run cargo build -p burnbox-cli --bin burnbox");
-        assert!(status.success(), "cargo build -p burnbox-cli --bin burnbox failed");
-    });
-    let exe = std::env::current_exe().unwrap();
-    let profile_dir = exe.parent().unwrap().parent().unwrap().to_path_buf();
-    let candidate = profile_dir.join("burnbox");
-    assert!(candidate.exists(), "burnbox binary missing at {}", candidate.display());
-    candidate
+    use std::sync::OnceLock;
+    static RESOLVED: OnceLock<PathBuf> = OnceLock::new();
+    RESOLVED
+        .get_or_init(|| {
+            if let Some(p) = option_env!("CARGO_BIN_EXE_burnbox") {
+                let path = PathBuf::from(p);
+                if path.is_file() {
+                    return path;
+                }
+            }
+            let exe = std::env::current_exe().expect("current_exe");
+            let profile_dir = exe
+                .parent()
+                .and_then(|deps| deps.parent())
+                .expect("target/<profile> dir")
+                .to_path_buf();
+            let candidate = profile_dir.join("burnbox");
+            if candidate.is_file() {
+                return candidate;
+            }
+            // Build into the SAME target directory the outer cargo test uses.
+            let target_dir = profile_dir
+                .parent()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| profile_dir.clone());
+            let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+            let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+            let output = Command::new(&cargo)
+                .args(["build", "-p", "burnbox-cli", "--bin", "burnbox"])
+                .arg("--target-dir")
+                .arg(&target_dir)
+                .current_dir(&manifest_dir)
+                .output()
+                .unwrap_or_else(|e| panic!("spawn {cargo}: {e}"));
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success(),
+                "cargo build -p burnbox-cli --bin burnbox failed ({}).\nstdout:\n{}\nstderr:\n{}",
+                output.status,
+                stdout.chars().rev().take(2000).collect::<String>().chars().rev().collect::<String>(),
+                stderr.chars().rev().take(2000).collect::<String>().chars().rev().collect::<String>()
+            );
+            let candidate = if profile_dir == target_dir.join(exe.parent().and_then(|deps| deps.parent()).and_then(|p| p.file_name()).unwrap_or_default()) {
+                profile_dir.join("burnbox")
+            } else {
+                profile_dir.join("burnbox")
+            };
+            if !candidate.is_file() {
+                // Last resort: locate the binary anywhere under target_dir.
+                let mut stack = vec![target_dir.clone()];
+                let mut found = None;
+                while let Some(dir) = stack.pop() {
+                    let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() {
+                            stack.push(p);
+                        } else if p.file_name().and_then(|n| n.to_str()) == Some("burnbox") {
+                            found = Some(p);
+                        }
+                    }
+                }
+                assert!(
+                    found.is_some(),
+                    "burnbox binary missing after build. profile_dir={} target_dir={} cargo={} manifest_dir={}\ncargo stdout:\n{}\ncargo stderr:\n{}",
+                    profile_dir.display(),
+                    target_dir.display(),
+                    cargo,
+                    manifest_dir.display(),
+                    stdout,
+                    stderr
+                );
+                return found.unwrap();
+            }
+            candidate
+        })
+        .clone()
 }
 
 // ---------------------------------------------------------------------------
