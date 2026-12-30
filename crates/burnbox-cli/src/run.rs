@@ -498,10 +498,15 @@ impl PortBridge for BridgeAdapter {
 }
 
 pub fn cmd_run(args: &RunArgs) -> i32 {
+    // Install signal handlers as the very first thing: a SIGINT arriving while
+    // the sandbox is being created or the manifest written must run the
+    // CleanupGuard instead of killing the process with the default disposition
+    // (which would orphan the run). See `interrupt_checkpoints`.
+    install_signal_handlers();
+    reset_signal_state();
     if check_cpu() != 0 {
         return 1;
     }
-    reset_signal_state();
     let target = match resolve_target(args.target.as_deref()) {
         Ok(t) => t,
         Err(e) => {
@@ -680,11 +685,28 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         cleanup_ran: false,
     };
 
+    // An interrupt that arrived between manifest creation and here: honour it
+    // through the guard so the run is never orphaned.
+    if interrupted() {
+        let sig = SIGNAL_RECEIVED.load(Ordering::SeqCst);
+        ui::warn_line(&format!("received {} — cleaning up", signal_name(sig)));
+        guard.run_cleanup(signal_name(sig));
+        armed.store(false, Ordering::SeqCst);
+        return 130;
+    }
+
     ui::step("start");
     if let Err(e) = backend.start(&handle, &spec) {
         ui::err_line(&format!("start: {e}"));
         guard.run_cleanup("start failed");
         return 1;
+    }
+    if interrupted() {
+        let sig = SIGNAL_RECEIVED.load(Ordering::SeqCst);
+        ui::warn_line(&format!("received {} — cleaning up", signal_name(sig)));
+        guard.run_cleanup(signal_name(sig));
+        armed.store(false, Ordering::SeqCst);
+        return 130;
     }
 
     ui::step("sync_in");
@@ -728,7 +750,6 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
     }
 
     // ---- Interactive path: watch ports + wait for signal ----
-    install_signal_handlers();
     let ports_to_forward: Vec<u16> = if spec.ports.is_empty() {
         Vec::new()
     } else {

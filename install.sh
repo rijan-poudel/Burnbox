@@ -1,6 +1,10 @@
 #!/bin/sh
 # Burnbox one-command installer.
 #
+# From a clone (works for private repos too):
+#   sh install.sh
+#
+# Or from anywhere (once the repository is public):
 #   curl -fsSL https://raw.githubusercontent.com/rijan-poudel/Burnbox/main/install.sh | sh
 #
 # Builds `burnbox` from source with Cargo (std-only, no external crates, no CGO,
@@ -19,35 +23,47 @@ fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 need() {
     if ! command -v "$1" >/dev/null 2>&1; then
+        if [ "$1" = "cargo" ]; then
+            fail "'cargo' not found. Install Rust 1.88+ first:  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+        fi
         fail "'$1' is required but not found on PATH"
     fi
 }
 
+# Resolve this script's directory so a local clone can be built in place.
+HERE="$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd || true)"
+
 say "Burnbox installer"
-say "  repo:   $REPO"
 say "  prefix: $PREFIX"
 
 need cargo
-need git
 
-TMPDIR_BUILD="$(mktemp -d 2>/dev/null || mktemp -d -t burnbox)"
-cleanup() { rm -rf "$TMPDIR_BUILD"; }
+TMPDIR_BUILD=""
+cleanup() { [ -n "$TMPDIR_BUILD" ] && rm -rf "$TMPDIR_BUILD"; }
 trap cleanup EXIT INT TERM
 
-say "→ cloning $REPO"
-if ! git clone --depth 1 "$REPO" "$TMPDIR_BUILD/Burnbox" >/dev/null 2>&1; then
-    fail "git clone failed (check network access to $REPO)"
+if [ -n "$HERE" ] && [ -f "$HERE/Cargo.toml" ] && [ -d "$HERE/crates/burnbox-cli" ]; then
+    # Running from a checkout: build from it directly (no network needed).
+    SRC_DIR="$HERE"
+    say "  source: local checkout $SRC_DIR"
+else
+    need git
+    say "  repo:   $REPO"
+    say "→ cloning $REPO"
+    TMPDIR_BUILD="$(mktemp -d 2>/dev/null || mktemp -d -t burnbox)"
+    if ! git clone --depth 1 "$REPO" "$TMPDIR_BUILD/Burnbox" >/dev/null 2>&1; then
+        fail "git clone failed (is the repo public or is your SSH/HTTPS auth set up? try: gh repo clone rijan-poudel/Burnbox)"
+    fi
+    SRC_DIR="$TMPDIR_BUILD/Burnbox"
 fi
 
 say "→ building release binary (std-only, offline)"
 (
-    cd "$TMPDIR_BUILD/Burnbox"
-    # Build only the CLI package (its workspace siblings are path dependencies,
-    # so burnbox-core/safety/net/backend are built automatically).
+    cd "$SRC_DIR"
     "$CARGO" build --release -p burnbox-cli --bin "$BIN_NAME"
 )
 
-SRC="$TMPDIR_BUILD/Burnbox/target/release/$BIN_NAME"
+SRC="$SRC_DIR/target/release/$BIN_NAME"
 [ -x "$SRC" ] || fail "build did not produce $SRC"
 
 mkdir -p "$PREFIX"

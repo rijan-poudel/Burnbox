@@ -5,22 +5,8 @@ use burnbox_core::types::{AuditReport, CheckStatus};
 use burnbox_safety::sanitizer::SanitizeReport;
 
 pub fn colors_enabled() -> bool {
-    if std::env::var_os("NO_COLOR").is_some() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        // isatty via /dev/tty presence check is unreliable; use `test -t 1`.
-        std::process::Command::new("/bin/sh")
-            .args(["-c", "test -t 1"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
-    #[cfg(not(unix))]
-    {
-        false
-    }
+    use std::io::IsTerminal;
+    std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal()
 }
 
 fn paint(enabled: bool, code: &str, text: &str) -> String {
