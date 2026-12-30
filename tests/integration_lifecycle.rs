@@ -109,11 +109,7 @@ fn burnbox_bin() -> PathBuf {
                 stdout.chars().rev().take(2000).collect::<String>().chars().rev().collect::<String>(),
                 stderr.chars().rev().take(2000).collect::<String>().chars().rev().collect::<String>()
             );
-            let candidate = if profile_dir == target_dir.join(exe.parent().and_then(|deps| deps.parent()).and_then(|p| p.file_name()).unwrap_or_default()) {
-                profile_dir.join("burnbox")
-            } else {
-                profile_dir.join("burnbox")
-            };
+            let candidate = profile_dir.join("burnbox");
             if !candidate.is_file() {
                 // Last resort: locate the binary anywhere under target_dir.
                 let mut stack = vec![target_dir.clone()];
