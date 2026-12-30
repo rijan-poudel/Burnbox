@@ -157,6 +157,10 @@ pub fn run() -> i32 {
     }
     match docker_has_network_none() {
         Some(_) => line("docker", "present (optional; not used for isolation)"),
+        None if binary_exists("docker") => line(
+            "docker",
+            "CLI found, daemon unreachable (optional; start Docker Desktop)",
+        ),
         None => line("docker", "not installed (optional)"),
     }
 

@@ -90,7 +90,7 @@ fn cmd_init(args: &cli::InitArgs) -> i32 {
         println!();
         println!("  {} Tart is not installed on this host.", ui::yellow("!"));
         println!("  Run this exact command yourself (Burnbox will not run brew for you):");
-        println!("      {}", ui::cyan("brew install cirruslabs/cli/tart"));
+        println!("      {}", ui::cyan(burnbox_backend::tart::TART_INSTALL_CMD));
         println!("  Then re-run: {}", ui::cyan(&format!("burnbox init --tier {tier}")));
         // On Linux there is no Tart; Tier 1 offline works today.
         if !cfg!(target_os = "macos") {
@@ -112,7 +112,7 @@ fn cmd_init(args: &cli::InitArgs) -> i32 {
             vec![
                 "clone".into(),
                 config.images.linux_base.clone(),
-                "burnbox-base-linux".into(),
+                burnbox_backend::tart::base_alias(burnbox_core::types::Tier::Linux).into(),
             ],
         ));
     }
@@ -122,7 +122,7 @@ fn cmd_init(args: &cli::InitArgs) -> i32 {
             vec![
                 "clone".into(),
                 config.images.macos_base.clone(),
-                "burnbox-base-macos".into(),
+                burnbox_backend::tart::base_alias(burnbox_core::types::Tier::Macos).into(),
             ],
         ));
     }

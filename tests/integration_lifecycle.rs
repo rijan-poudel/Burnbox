@@ -787,6 +787,73 @@ fn cli_audit_on_fixture_reports_secret_stripping_and_fails_closed_without_backen
     assert!(stdout.contains("$HOME") && stdout.contains("NOT MOUNTED"), "{stdout}");
 }
 
+#[test]
+fn cli_init_hint_names_live_tart_tap_and_never_the_dead_one() {
+    let home = unique_tmp("init-home");
+    let out = Command::new(burnbox_bin())
+        .args(["init", "--tier", "linux"])
+        .env("BURNBOX_HOME", &home)
+        .env("NO_COLOR", "1")
+        // Hide any installed tart so the "not installed" branch is exercised
+        // deterministically, even on a macOS host that has Tart.
+        .env("PATH", "/nonexistent")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("cirruslabs/cli/tart"),
+        "dead Homebrew tap must never be suggested: {stdout}"
+    );
+    if stdout.contains("Tart is not installed") {
+        assert!(
+            stdout.contains("brew install openai/tools/tart"),
+            "must print the live tap: {stdout}"
+        );
+        assert!(
+            stdout.contains("burnbox init --tier linux"),
+            "must print the tier-specific re-run command: {stdout}"
+        );
+    }
+    let _ = fs::remove_dir_all(&home);
+
+    // With a stub `tart` on PATH, `init` prints its clone plan. It must clone
+    // to the same alias `check_prereqs`/`create_instance` resolve, otherwise
+    // `burnbox init --yes` can never enable `burnbox run` (the original bug).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let stub_dir = unique_tmp("init-stub-bin");
+        let stub = stub_dir.join("tart");
+        fs::write(&stub, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            stub_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let plan = Command::new(burnbox_bin())
+            .args(["init", "--tier", "linux"])
+            .env("PATH", &path)
+            .env("NO_COLOR", "1")
+            .output()
+            .unwrap();
+        let plan_out = String::from_utf8_lossy(&plan.stdout);
+        assert!(
+            plan_out.contains("tart clone"),
+            "init with tart on PATH must print the clone plan: {plan_out}"
+        );
+        assert!(
+            plan_out.contains("burnbox-base-linux"),
+            "init plan must clone to the alias that run resolves: {plan_out}"
+        );
+        assert!(
+            !plan_out.contains("cirruslabs/cli/tart"),
+            "dead Homebrew tap must never be suggested: {plan_out}"
+        );
+        let _ = fs::remove_dir_all(&stub_dir);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 11. Real CLI lifecycle: boot, signal cleanup, burn
 // ---------------------------------------------------------------------------

@@ -163,7 +163,7 @@ impl HypervisorBackend for SeatbeltBackend {
             if find_in_path("bwrap").is_none() {
                 return PrereqReport::fail(
                     "bwrap (bubblewrap)",
-                    "install bubblewrap: sudo apt install bubblewrap  # or use --tier linux with Tart",
+                    "install bubblewrap (e.g. sudo apt install bubblewrap) then re-run; or on macOS use --tier linux with Tart",
                 );
             }
             if spec.net_mode != NetMode::None {

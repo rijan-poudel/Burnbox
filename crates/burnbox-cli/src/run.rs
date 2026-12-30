@@ -122,6 +122,7 @@ struct Plan {
     audit: AuditReport,
     decision_signals: Vec<String>,
     backend_id: &'static str,
+    prereq_hints: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -201,6 +202,7 @@ fn build_plan(
     let prereqs = backend.check_prereqs(&spec, &config);
     let backend_id = backend.id();
     let audit = evaluate(&spec, &sanitize, &backend.caps(), &prereqs, &blocked, backend_id);
+    let prereq_hints = if prereqs.ok { Vec::new() } else { prereqs.hints.clone() };
     Ok(Plan {
         spec,
         sanitize,
@@ -208,6 +210,7 @@ fn build_plan(
         audit,
         decision_signals: decision.signals,
         backend_id,
+        prereq_hints,
     })
 }
 
@@ -259,6 +262,13 @@ fn print_plan_safe(plan: &Plan) -> bool {
         let _ = writeln!(w, "{}", ui::render_audit(&plan.audit));
         let _ = writeln!(w, "{}", ui::bold("Skipped secrets"));
         let _ = write!(w, "{}", ui::render_skipped_secrets(&plan.sanitize));
+        if !plan.prereq_hints.is_empty() {
+            let _ = writeln!(w);
+            let _ = writeln!(w, "{}", ui::bold("Backend fix"));
+            for h in &plan.prereq_hints {
+                let _ = writeln!(w, "  {} {}", ui::dim("fix:"), h);
+            }
+        }
     }
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
