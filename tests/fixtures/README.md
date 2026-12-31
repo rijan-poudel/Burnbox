@@ -29,3 +29,7 @@ exfiltrating `hooks/pre-commit`) is therefore kept in tracked template form:
 
 The Makefile smoke targets (`burnbox audit tests/fixtures/dirty-repo`) run
 directly against the committed `dirty-repo/` directory.
+
+For an interactive `--open` demo, use the bundled sample app instead:
+`burnbox run examples/hello-web --open` serves a static page with
+`python3 -m http.server 8000` inside the sandbox.

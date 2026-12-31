@@ -24,13 +24,19 @@ Install `burnbox` onto your `PATH` (from a checkout; never escalates privileges,
 sh install.sh
 ```
 
-Then:
+Then, from inside the checkout, with the bundled sample app:
 
 ```sh
-burnbox run ./sketchy-takehome --profile interview
-burnbox run ./webapp --open
-burnbox run ./my-agent --profile agent --exec "rm -rf /"
-burnbox audit ./dirty-repo
+burnbox run examples/hello-web --open
+burnbox run tests/fixtures/dirty-repo --dry-run
+burnbox audit tests/fixtures/dirty-repo
+```
+
+And with a repo of your own (substitute its path):
+
+```sh
+burnbox run ./path/to/your-app --open
+burnbox run ./path/to/your-app --profile agent --exec "rm -rf /"
 ```
 
 (One command per line, no trailing `#` comments — interactive zsh treats `#` as
