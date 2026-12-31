@@ -256,9 +256,118 @@ pub const TART_INSTALL_CMD: &str = "brew install openai/tools/tart";
 /// Softnet requires macOS 26 (Tahoe).
 pub const SOFTNET_INSTALL_CMD: &str = "brew install openai/tools/softnet";
 
-/// Whether Softnet is on PATH (Tart finds it there; see `Softnet.swift`).
-fn softnet_available() -> bool {
-    find_in_path("softnet")
+/// Full path of a binary on `PATH`, if present.
+fn which_path(bin: &str) -> Option<std::path::PathBuf> {
+    std::env::var("PATH").ok().and_then(|path| {
+        path.split(':')
+            .map(|dir| Path::new(dir).join(bin))
+            .find(|p| p.is_file())
+    })
+}
+
+/// The privilege setup Softnet needs (its README: a SUID bit on the binary
+/// **or** passwordless sudo — it creates a vmnet interface and tweaks DHCP).
+///
+/// Burnbox never mutates permissions; this only reports what is missing so the
+/// audit/doctor can print the exact fix instead of failing mid-boot.
+#[cfg(unix)]
+fn softnet_privilege_state() -> SoftnetPriv {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let Some(path) = which_path("softnet") else {
+        return SoftnetPriv::NotInstalled;
+    };
+    let (setuid_root, sudo_ok) = match fs::metadata(&path) {
+        Ok(meta) => {
+            // Setuid root: the set-uid bit is 0o4000 and the owner is root (0).
+            let suid = meta.permissions().mode() & 0o4000 != 0 && meta.uid() == 0;
+            (suid, !suid && sudo_is_passwordless())
+        }
+        Err(_) => (false, sudo_is_passwordless()),
+    };
+    classify_softnet_priv(path, setuid_root, sudo_ok)
+}
+
+/// Pure classification so the privilege rules can be unit-tested without
+/// touching the host (`setuid_root` = binary is setuid-root, `sudo_ok` =
+/// passwordless sudo works).
+fn classify_softnet_priv(
+    path: std::path::PathBuf,
+    setuid_root: bool,
+    sudo_ok: bool,
+) -> SoftnetPriv {
+    if setuid_root {
+        SoftnetPriv::Setuid
+    } else if sudo_ok {
+        SoftnetPriv::PasswordlessSudo
+    } else {
+        SoftnetPriv::NeedsRoot { path }
+    }
+}
+
+#[cfg(not(unix))]
+fn softnet_privilege_state() -> SoftnetPriv {
+    match which_path("softnet") {
+        Some(path) => SoftnetPriv::Setuid,
+        None => SoftnetPriv::NotInstalled,
+    }
+}
+
+#[cfg(unix)]
+fn sudo_is_passwordless() -> bool {
+    let status = Command::new("sudo")
+        .args(["-n", "true"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    matches!(status, Ok(s) if s.success())
+}
+
+/// One-line Softnet readiness for `burnbox doctor`:
+/// `None` when it is installed and can get root, else `(status, fix)`.
+pub fn softnet_doctor_status() -> Option<(String, Option<String>)> {
+    match softnet_privilege_state() {
+        SoftnetPriv::Setuid => None,
+        SoftnetPriv::PasswordlessSudo => None,
+        SoftnetPriv::NotInstalled => Some((
+            "not found".to_string(),
+            Some(format!("install it (macOS 26+): {SOFTNET_INSTALL_CMD}")),
+        )),
+        SoftnetPriv::NeedsRoot { path } => Some((
+            format!("found, but cannot get root ({})", path.display()),
+            Some(format!(
+                "give it the SUID bit: {} (or configure passwordless sudo)",
+                softnet_fix_cmd(&path)
+            )),
+        )),
+    }
+}
+
+/// Softnet is installed *and* can get the root it needs to filter the VM NIC.
+fn softnet_ready() -> bool {
+    matches!(
+        softnet_privilege_state(),
+        SoftnetPriv::Setuid | SoftnetPriv::PasswordlessSudo
+    )
+}
+
+/// Whether Softnet can actually be started by the current user.
+#[derive(Debug, PartialEq, Eq)]
+enum SoftnetPriv {
+    NotInstalled,
+    Setuid,
+    PasswordlessSudo,
+    NeedsRoot { path: std::path::PathBuf },
+}
+
+/// Exact one-liner that gives Softnet the root it needs (run by the user, never
+/// by burnbox): the SUID bit on the installed binary.
+fn softnet_fix_cmd(path: &Path) -> String {
+    format!(
+        "sudo chown root:wheel {} && sudo chmod u+s {}",
+        shell_quote(&path.display().to_string()),
+        shell_quote(&path.display().to_string())
+    )
 }
 
 /// Local VM names reported by `tart list -q` (empty when the command fails).
@@ -356,8 +465,10 @@ impl HypervisorBackend for TartBackend {
             auto_localhost: true,
             kernel_isolation: true,
             // Softnet (the Tart packet filter) is what makes the CIDR/offline
-            // claims true; without it the VM NIC is unfiltered NAT.
-            egress_filter: cfg!(target_os = "macos") && softnet_available(),
+            // claims true; without it the VM NIC is unfiltered NAT. It also has
+            // to be able to get root (SUID or passwordless sudo) or it cannot
+            // create its vmnet interface at all.
+            egress_filter: cfg!(target_os = "macos") && softnet_ready(),
         }
     }
 
@@ -386,13 +497,25 @@ impl HypervisorBackend for TartBackend {
                 ),
             );
         }
-        if !softnet_available() {
-            return PrereqReport::fail(
-                "softnet (Tart packet filter for LAN/metadata blocking)",
-                format!(
-                    "install Softnet (requires macOS 26+): {SOFTNET_INSTALL_CMD} — or use `--tier lite` for Seatbelt-isolated runs"
-                ),
-            );
+        match softnet_privilege_state() {
+            SoftnetPriv::NotInstalled => {
+                return PrereqReport::fail(
+                    "softnet (Tart packet filter for LAN/metadata blocking)",
+                    format!(
+                        "install Softnet (requires macOS 26+): {SOFTNET_INSTALL_CMD} — or use `--tier lite` for Seatbelt-isolated runs"
+                    ),
+                );
+            }
+            SoftnetPriv::NeedsRoot { path } => {
+                return PrereqReport::fail(
+                    "softnet (Tart packet filter for LAN/metadata blocking)",
+                    format!(
+                        "Softnet needs root to create its vmnet interface: give it the SUID bit with `{}` (or configure passwordless sudo) — or use `--tier lite` for Seatbelt-isolated runs",
+                        softnet_fix_cmd(&path)
+                    ),
+                );
+            }
+            SoftnetPriv::Setuid | SoftnetPriv::PasswordlessSudo => {}
         }
         let mut r = PrereqReport::ready();
         if spec.gpu {
@@ -437,10 +560,19 @@ impl HypervisorBackend for TartBackend {
 
     fn start(&self, handle: &InstanceHandle, spec: &SandboxSpec) -> Result<GuestTransport, String> {
         let vm = handle.vm_name.as_deref().ok_or("missing Tart VM name")?;
-        if !softnet_available() {
-            return Err(format!(
-                "Softnet is required to isolate Tart VM networking (LAN/metadata blocking); install it: {SOFTNET_INSTALL_CMD} (requires macOS 26+)"
-            ));
+        match softnet_privilege_state() {
+            SoftnetPriv::NotInstalled => {
+                return Err(format!(
+                    "Softnet is required to isolate Tart VM networking (LAN/metadata blocking); install it: {SOFTNET_INSTALL_CMD} (requires macOS 26+)"
+                ));
+            }
+            SoftnetPriv::NeedsRoot { path } => {
+                return Err(format!(
+                    "Softnet needs root to create its vmnet interface; run: {}",
+                    softnet_fix_cmd(&path)
+                ));
+            }
+            SoftnetPriv::Setuid | SoftnetPriv::PasswordlessSudo => {}
         }
         let args = tart_run_args(vm, spec);
         // `tart run` holds the foreground until the VM stops. Its output goes to
@@ -988,6 +1120,37 @@ mod tests {
     #[test]
     fn softnet_install_hint_is_the_live_tap() {
         assert_eq!(SOFTNET_INSTALL_CMD, "brew install openai/tools/softnet");
+    }
+
+    #[test]
+    fn softnet_priv_classification_prefers_setuid_then_sudo_then_fix() {
+        let path = std::path::PathBuf::from("/opt/homebrew/bin/softnet");
+        assert_eq!(
+            classify_softnet_priv(path.clone(), true, false),
+            SoftnetPriv::Setuid
+        );
+        assert_eq!(
+            classify_softnet_priv(path.clone(), false, true),
+            SoftnetPriv::PasswordlessSudo
+        );
+        assert_eq!(
+            classify_softnet_priv(path.clone(), false, false),
+            SoftnetPriv::NeedsRoot { path }
+        );
+    }
+
+    #[test]
+    fn softnet_fix_cmd_is_a_paste_safe_absolute_command() {
+        let cmd = softnet_fix_cmd(Path::new("/opt/homebrew/bin/softnet"));
+        assert_eq!(
+            cmd,
+            "sudo chown root:wheel '/opt/homebrew/bin/softnet' && sudo chmod u+s '/opt/homebrew/bin/softnet'"
+        );
+        // A path with a space must stay one shell word.
+        let spaced = softnet_fix_cmd(Path::new("/Users/me/My Tools/softnet"));
+        assert!(spaced.contains("'/Users/me/My Tools/softnet'"), "{spaced}");
+        // Never a comment, glob, or placeholder — paste-safe in interactive zsh.
+        assert!(!cmd.contains('#'), "{cmd}");
     }
 
     #[test]

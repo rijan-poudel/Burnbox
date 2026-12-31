@@ -56,7 +56,7 @@ fn cmd_init(args: &cli::InitArgs) -> i32 {
     let want_macos = tier == "macos" || tier == "all";
 
     println!("{}", ui::bold("burnbox init — one-time base image setup"));
-    println!("  This never runs sudo and never installs packages for you.");
+    println!("  This never escalates privileges and never installs packages for you.");
     println!();
 
     if want_linux {
@@ -102,6 +102,19 @@ fn cmd_init(args: &cli::InitArgs) -> i32 {
             );
         }
         return 1;
+    }
+
+    // Softnet is what filters the VM's NIC; without it `run` fails closed at
+    // audit time. Say so here rather than after the ~3 GB download.
+    if cfg!(target_os = "macos") {
+        if let Some((status, fix)) = burnbox_backend::tart::softnet_doctor_status() {
+            println!();
+            println!("  {} softnet: {status}", ui::yellow("!"));
+            if let Some(fix) = fix {
+                println!("  {}", ui::dim("fix:"));
+                println!("      {}", ui::cyan(&fix));
+            }
+        }
     }
 
     println!();
