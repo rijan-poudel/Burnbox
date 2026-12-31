@@ -932,11 +932,17 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         let _ = backend.destroy(&handle);
         if let Some(pool_id) = &warm_pool_id {
             // The claim never became a run: burn the claimed VM so nothing leaks.
-            warm::abandon_claim(&warm::Claimed {
+            // If the delete fails too, the marker stays for `burnbox gc`.
+            if let Err(e) = warm::abandon_claim(&warm::Claimed {
                 pool_id: pool_id.clone(),
                 guest_ip: String::new(),
                 claim_ms: 0,
-            });
+                backend: backend.id().to_string(),
+            }) {
+                ui::warn_line(&format!(
+                    "abandoned claim {pool_id}: {e} (kept for `burnbox gc`)"
+                ));
+            }
         }
         if let Some(p) = proxy.take() {
             p.stop();

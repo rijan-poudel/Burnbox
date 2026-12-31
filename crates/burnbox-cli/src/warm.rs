@@ -239,6 +239,8 @@ pub struct Claimed {
     pub guest_ip: String,
     /// How long the claim itself took (CAS + IP lookup), milliseconds.
     pub claim_ms: u128,
+    /// Backend that owns the claimed VM ("tart" or "mock").
+    pub backend: String,
 }
 
 /// Two warm sandboxes are interchangeable for a run when the offline-ness of
@@ -320,6 +322,7 @@ pub fn try_claim(run_id: &str, tier: Tier, net: NetMode, backend: &str) -> Optio
         pool_id: cand.id,
         guest_ip,
         claim_ms: started.elapsed().as_millis(),
+        backend: cand.backend,
     })
 }
 
@@ -335,35 +338,69 @@ pub fn finish_claim(pool_id: &str) {
 }
 
 /// Abandons a claim that could not be turned into a run (e.g. the manifest
-/// could not be written): burn the VM so nothing leaks, drop the marker.
-pub fn abandon_claim(claim: &Claimed) {
+/// could not be written): burn the VM so nothing leaks, then drop the marker.
+///
+/// If the VM cannot be deleted the marker is KEPT and the error returned: the
+/// claim is still listed under the dead pid, so the next `burnbox gc` deletes
+/// the VM rather than leaking it. A mock claim has no VM to delete.
+pub fn abandon_claim(claim: &Claimed) -> Result<(), String> {
     let vm = format!("burnbox-{}", claim.pool_id);
-    let _ = stop_and_delete_vm(&vm);
+    if claim.backend != "mock" {
+        stop_and_delete_vm(&vm)?;
+    }
     finish_claim(&claim.pool_id);
+    Ok(())
+}
+
+/// Result of reclaiming orphaned warm claims: ids that were fully cleaned up
+/// and errors for claims whose VM could not be deleted (marker kept so a later
+/// gc retries).
+#[derive(Debug)]
+pub struct OrphanReapReport {
+    pub reaped: Vec<String>,
+    pub errors: Vec<String>,
 }
 
 /// VMs left claimed by a run that died between the CAS and the end of its own
 /// cleanup. A marker whose pid is alive belongs to a live run and is left
 /// alone; a dead pid means the claimed VM is an orphan: delete VM + workdir +
-/// marker.
-pub fn reap_orphaned_claims() -> Vec<String> {
-    let mut destroyed = Vec::new();
+/// marker. A mock pool entry has no VM to delete (the marker is the renamed
+/// manifest JSON, so its `backend` is known). If the VM delete fails the marker
+/// is KEPT and the error reported, so the next gc retries instead of leaking
+/// the VM.
+pub fn reap_orphaned_claims() -> OrphanReapReport {
+    let mut report = OrphanReapReport {
+        reaped: Vec::new(),
+        errors: Vec::new(),
+    };
     for (id, pid, path) in claim_markers() {
         if state::pid_alive(pid) {
             continue;
         }
-        let vm = format!("burnbox-{id}");
-        let _ = stop_and_delete_vm(&vm);
+        let backend = fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| WarmManifest::from_json(&s).ok())
+            .map(|m| m.backend)
+            .unwrap_or_default();
+        if backend != "mock" {
+            let vm = format!("burnbox-{id}");
+            if let Err(e) = stop_and_delete_vm(&vm) {
+                // The claimed VM may still be running; keep the marker so a
+                // later gc (with tart present) can finish the delete.
+                report.errors.push(e);
+                continue;
+            }
+        }
         if let Ok(workdir) = burnbox_core::types::default_warm_workdir(&id) {
             if let Ok(root) = warm_dir() {
                 let _ = burnbox_safety::safefs::remove_under(&root, &workdir);
             }
         }
         if fs::remove_file(&path).is_ok() {
-            destroyed.push(id);
+            report.reaped.push(id);
         }
     }
-    destroyed
+    report
 }
 
 // ---------------------------------------------------------------------------
@@ -382,11 +419,12 @@ pub struct WarmReapReport {
 }
 
 pub fn reap_warm() -> WarmReapReport {
+    let orphans = reap_orphaned_claims();
     let mut report = WarmReapReport {
         reaped: Vec::new(),
         live: Vec::new(),
-        orphaned_claims: reap_orphaned_claims(),
-        errors: Vec::new(),
+        orphaned_claims: orphans.reaped,
+        errors: orphans.errors,
     };
     for m in list_warm() {
         if warm_vm_alive(&m) {
@@ -565,8 +603,13 @@ fn warm_stop() -> i32 {
         let _ = manifest_path(&m.id).map(fs::remove_file);
         ui::ok_line(&format!("stopped warm sandbox {}", m.id));
     }
-    for id in reap_orphaned_claims() {
+    let orphans = reap_orphaned_claims();
+    for id in orphans.reaped {
         ui::ok_line(&format!("reclaimed orphaned claim {id}"));
+    }
+    for e in orphans.errors {
+        ui::warn_line(&e);
+        rc = 1;
     }
     if manifests.is_empty() && rc == 0 {
         println!("(warm pool is empty)");
@@ -725,14 +768,27 @@ mod tests {
             assert!(list_warm().is_empty(), "a claimed VM is no longer in the pool");
             // The winner's marker names a live pid -> not reaped.
             let r = reap_orphaned_claims();
-            assert!(r.is_empty(), "unexpectedly reaped {r:?} from {:?}", dir);
+            assert!(
+                r.reaped.is_empty() && r.errors.is_empty(),
+                "unexpectedly reaped {r:?} from {:?}",
+                dir
+            );
             assert!(mine.exists());
             // A marker whose pid is gone (a crashed run) is reclaimed.
             fs::remove_file(&mine).unwrap();
             fs::create_dir_all(dir.join("warm-deadbeef")).unwrap();
-            fs::write(dir.join(claim_marker_name("warm-deadbeef", 999999)), "").unwrap();
+            // A claim marker is the renamed pool manifest (JSON), so the
+            // reaper knows a mock entry has no VM to delete.
+            let mut dead = sample("warm-deadbeef", WarmStatus::Ready, NetMode::None);
+            dead.backend = "mock".into(); // mock entries have no VM to delete
+            fs::write(
+                dir.join(claim_marker_name("warm-deadbeef", 999999)),
+                dead.to_json(),
+            )
+            .unwrap();
             let reaped = reap_orphaned_claims();
-            assert_eq!(reaped, vec!["warm-deadbeef".to_string()]);
+            assert_eq!(reaped.reaped, vec!["warm-deadbeef".to_string()]);
+            assert!(reaped.errors.is_empty(), "{:?}", reaped.errors);
             assert!(claim_markers().is_empty());
             assert!(!dir.join("warm-deadbeef").exists(), "warm workdir removed");
             // finish_claim removes a matching marker and leaves others alone.
@@ -817,6 +873,91 @@ mod tests {
             assert!(report.reaped.is_empty(), "must not claim a reaped VM: {:?}", report.reaped);
             assert!(!report.errors.is_empty(), "must report the failed delete");
             assert!(manifest_path("warm-stuck001").unwrap().exists());
+            std::env::set_var("PATH", old_path);
+        });
+    }
+
+    #[test]
+    fn orphaned_claim_is_kept_when_its_vm_cannot_be_deleted() {
+        let _guard = env_lock();
+        with_home("orphan-fail", |home| {
+            // tart exists but `delete` fails for the orphaned claim's VM: the
+            // marker must survive so the next gc deletes it instead of leaking.
+            let bin = home.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let shim = bin.join("tart");
+            fs::write(
+                &shim,
+                "#!/bin/sh\nif [ \"$1\" = delete ]; then echo busy >&2; exit 1; fi\nexit 0\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let old_path = std::env::var("PATH").unwrap_or_default();
+            std::env::set_var("PATH", format!("{}:{old_path}", bin.display()));
+
+            let dir = warm_dir().unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            let mut m = sample("warm-orphan01", WarmStatus::Ready, NetMode::None);
+            m.backend = "tart".into();
+            let marker = dir.join(claim_marker_name(&m.id, 999999));
+            fs::write(&marker, m.to_json()).unwrap();
+            let report = reap_orphaned_claims();
+            assert!(report.reaped.is_empty(), "{:?}", report.reaped);
+            assert!(!report.errors.is_empty(), "must report the failed delete");
+            assert!(marker.exists(), "marker kept for the next gc");
+            std::env::set_var("PATH", old_path);
+        });
+    }
+
+    #[test]
+    fn abandon_claim_keeps_the_marker_when_the_vm_delete_fails() {
+        let _guard = env_lock();
+        with_home("abandon", |home| {
+            let bin = home.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let shim = bin.join("tart");
+            fs::write(
+                &shim,
+                "#!/bin/sh\nif [ \"$1\" = delete ]; then echo busy >&2; exit 1; fi\nexit 0\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let old_path = std::env::var("PATH").unwrap_or_default();
+            std::env::set_var("PATH", format!("{}:{old_path}", bin.display()));
+
+            let dir = warm_dir().unwrap();
+            fs::create_dir_all(&dir).unwrap();
+            let marker = dir.join(claim_marker_name("warm-abandon1", 999998));
+            fs::write(&marker, "{}").unwrap();
+            let claim = Claimed {
+                pool_id: "warm-abandon1".into(),
+                guest_ip: "198.51.100.1".into(),
+                claim_ms: 0,
+                backend: "tart".into(),
+            };
+            let res = abandon_claim(&claim);
+            assert!(res.is_err(), "must report the failed VM delete");
+            assert!(marker.exists(), "marker kept so gc retries the delete");
+
+            // A mock claim has no VM: the marker is dropped without needing tart.
+            let marker2 = dir.join(claim_marker_name("warm-mock00001", 999997));
+            fs::write(&marker2, "{}").unwrap();
+            let mock_claim = Claimed {
+                pool_id: "warm-mock00001".into(),
+                guest_ip: "in-memory://burnbox".into(),
+                claim_ms: 0,
+                backend: "mock".into(),
+            };
+            assert!(abandon_claim(&mock_claim).is_ok());
+            assert!(!marker2.exists(), "mock marker dropped");
             std::env::set_var("PATH", old_path);
         });
     }
