@@ -408,23 +408,45 @@ mod tests {
         // Sub-second and whole-second intervals format as shell decimals.
         assert!(stream_ports_script(1000).contains("sleep 1.000"));
         assert!(stream_ports_script(1).contains("sleep 0.050"), "floor is 50ms");
-        // Validation: the script is real POSIX shell that emits a frame when
-        // run by `sh -c` (read two lines, then kill the loop).
+        // Validation: the script is real POSIX shell that emits a complete
+        // frame when run by `sh -c`. The script targets the Linux GUEST (where
+        // /proc/net/tcp{,6} always exist); run on the host it still has to
+        // frame correctly — on a non-Linux host the `cat` is empty, so the
+        // frame closes immediately instead of hanging or failing.
         #[cfg(unix)]
         {
             use burnbox_core::procstream::{ExecStream, LineRead};
             let stream = ExecStream::spawn("sh", &["-c".to_string(), script.clone()], false).unwrap();
-            let first = stream.next_line(Duration::from_secs(5));
-            let second = stream.next_line(Duration::from_secs(5));
+            let mut rows: Vec<String> = Vec::new();
+            let mut saw_begin = false;
+            let mut closed = false;
+            for _ in 0..256 {
+                match stream.next_line(Duration::from_secs(5)) {
+                    LineRead::Line(l) => {
+                        if l.trim() == "@@burnbox-ports" {
+                            saw_begin = true;
+                        } else if l.trim() == "@@end" {
+                            closed = true;
+                            break;
+                        } else {
+                            rows.push(l);
+                        }
+                    }
+                    _ => break,
+                }
+            }
             stream.kill();
-            assert!(
-                matches!(&first, LineRead::Line(l) if l.contains("@@burnbox-ports")),
-                "script produced no frame: {first:?}"
-            );
-            assert!(
-                matches!(&second, LineRead::Line(l) if l.contains("sl") || l.contains("local_address")),
-                "frame must carry the /proc table header: {second:?}"
-            );
+            assert!(saw_begin, "script produced no @@burnbox-ports frame: {rows:?}");
+            assert!(closed, "frame never closed with @@end: {rows:?}");
+            if cfg!(target_os = "linux") {
+                // /proc exists on the host: the frame carries the table header.
+                assert!(
+                    rows.iter().any(|l| l.contains("sl") || l.contains("local_address")),
+                    "frame must carry the /proc table header on Linux: {rows:?}"
+                );
+            }
+            // Off Linux the `cat` is empty and the frame still closes at once —
+            // it must never hang waiting for a table that does not exist.
         }
     }
 
