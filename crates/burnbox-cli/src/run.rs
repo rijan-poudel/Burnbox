@@ -526,11 +526,16 @@ struct CleanupGuard {
 }
 
 impl CleanupGuard {
-    fn run_cleanup(&mut self, reason: &str) {
+    /// Runs the cleanup and reports it. Returns the milliseconds the actual
+    /// work took (stopping services + stopping/destroying the sandbox +
+    /// removing state), excluding the human-facing report line so `--timings`
+    /// measures work rather than terminal I/O.
+    fn run_cleanup(&mut self, reason: &str) -> u128 {
         if self.cleanup_ran {
-            return;
+            return 0;
         }
         self.cleanup_ran = true;
+        let started = Instant::now();
         if let Some(w) = self.watcher.take() {
             w.stop();
         }
@@ -543,6 +548,7 @@ impl CleanupGuard {
         }
         // Always stop the VM; only destroy when not kept.
         let _ = self.backend.stop(&self.handle);
+        let report_line;
         if self.keep {
             if let Some(m) = &self.manifest {
                 let mut kept = m.clone();
@@ -550,10 +556,10 @@ impl CleanupGuard {
                 kept.forwarded_ports = self.portmap.forwarded_ports();
                 let _ = state::save_manifest(&kept);
             }
-            ui::ok_line(&format!(
+            report_line = format!(
                 "sandbox kept ({reason}). resume with: burnbox ports {id}  |  burn: burnbox burn {id}",
                 id = self.handle.id
-            ));
+            );
         } else {
             let _ = self.backend.destroy(&self.handle);
             if let Some(m) = &self.manifest {
@@ -571,8 +577,11 @@ impl CleanupGuard {
                     let _ = burnbox_safety::safefs::remove_under(&root, &self.workdir);
                 }
             }
-            ui::ok_line(&format!("burned sandbox {} ({reason})", self.handle.id));
+            report_line = format!("burned sandbox {} ({reason})", self.handle.id);
         }
+        let ms = started.elapsed().as_millis();
+        ui::ok_line(&report_line);
+        ms
     }
 }
 
@@ -1065,9 +1074,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
                 if handle.backend == "tart" {
                     export_tart_snapshot(&backend, &handle, &spec.workdir);
                 }
-                let burn_started = Instant::now();
-                guard.run_cleanup("exec finished");
-                timings.burn_ms = burn_started.elapsed().as_millis();
+                timings.burn_ms = guard.run_cleanup("exec finished");
                 if args.timings {
                     print!("{}", render_timings(&timings));
                 }
@@ -1300,9 +1307,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         "received {} — cleaning up",
         signal_name(sig)
     ));
-    let burn_started = Instant::now();
-    guard.run_cleanup(signal_name(sig));
-    timings.burn_ms = burn_started.elapsed().as_millis();
+    timings.burn_ms = guard.run_cleanup(signal_name(sig));
     // Mark cleanup complete so Drop does not run it twice.
     armed.store(false, Ordering::SeqCst);
     if args.timings {
