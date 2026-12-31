@@ -229,6 +229,24 @@ fn base_image<'a>(spec: &SandboxSpec, config: &'a Config) -> &'a str {
     }
 }
 
+/// The remote base image configured for `tier`.
+pub fn base_image_for(tier: Tier, config: &Config) -> &str {
+    match tier {
+        Tier::Macos => &config.images.macos_base,
+        Tier::Lite | Tier::Linux => &config.images.linux_base,
+    }
+}
+
+/// True when a local base image for `tier` already exists (the configured
+/// remote name or the `burnbox init` alias).
+pub fn base_installed(tier: Tier, config: &Config) -> bool {
+    let local = local_vms();
+    let remote = base_image_for(tier, config);
+    local
+        .iter()
+        .any(|v| v == remote || v == base_alias(tier))
+}
+
 /// The local alias `burnbox init` clones the base image to. Kept in sync with
 /// `crates/burnbox-cli/src/main.rs` (`cmd_init`).
 pub fn base_alias(tier: Tier) -> &'static str {
@@ -257,7 +275,7 @@ pub const TART_INSTALL_CMD: &str = "brew install openai/tools/tart";
 pub const SOFTNET_INSTALL_CMD: &str = "brew install openai/tools/softnet";
 
 /// Full path of a binary on `PATH`, if present.
-fn which_path(bin: &str) -> Option<std::path::PathBuf> {
+pub fn which_path(bin: &str) -> Option<std::path::PathBuf> {
     std::env::var("PATH").ok().and_then(|path| {
         path.split(':')
             .map(|dir| Path::new(dir).join(bin))
@@ -331,12 +349,14 @@ pub fn softnet_doctor_status() -> Option<(String, Option<String>)> {
         SoftnetPriv::PasswordlessSudo => None,
         SoftnetPriv::NotInstalled => Some((
             "not found".to_string(),
-            Some(format!("install it (macOS 26+): {SOFTNET_INSTALL_CMD}")),
+            Some(format!(
+                "run `burnbox setup --yes` (installs it, macOS 26+: {SOFTNET_INSTALL_CMD})"
+            )),
         )),
         SoftnetPriv::NeedsRoot { path } => Some((
             format!("found, but cannot get root ({})", path.display()),
             Some(format!(
-                "give it the SUID bit: {} (or configure passwordless sudo)",
+                "run `burnbox setup --yes` (or: {}, or configure passwordless sudo)",
                 softnet_fix_cmd(&path)
             )),
         )),
@@ -352,17 +372,27 @@ fn softnet_ready() -> bool {
 }
 
 /// Whether Softnet can actually be started by the current user.
-#[derive(Debug, PartialEq, Eq)]
-enum SoftnetPriv {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SoftnetPriv {
+    /// Not on `PATH`.
     NotInstalled,
+    /// Installed with the SUID bit owned by root.
     Setuid,
+    /// Installed and `sudo -n true` succeeds (passwordless sudo available).
     PasswordlessSudo,
+    /// Installed but cannot get root: needs the SUID bit or passwordless sudo.
     NeedsRoot { path: std::path::PathBuf },
 }
 
-/// Exact one-liner that gives Softnet the root it needs (run by the user, never
-/// by burnbox): the SUID bit on the installed binary.
-fn softnet_fix_cmd(path: &Path) -> String {
+/// Public snapshot of Softnet's install + privilege state (for `burnbox setup`
+/// and `burnbox doctor`).
+pub fn softnet_status() -> SoftnetPriv {
+    softnet_privilege_state()
+}
+
+/// Exact one-liner that gives Softnet the root it needs (run by the user, or by
+/// the explicit `burnbox setup` command): the SUID bit on the installed binary.
+pub fn softnet_fix_cmd(path: &Path) -> String {
     format!(
         "sudo chown root:wheel {} && sudo chmod u+s {}",
         shell_quote(&path.display().to_string()),
@@ -482,7 +512,10 @@ impl HypervisorBackend for TartBackend {
         if !find_in_path("tart") {
             return PrereqReport::fail(
                 "tart CLI",
-                format!("install Tart: {TART_INSTALL_CMD} (then: {})", init_cmd_for(spec.tier)),
+                format!(
+                    "run `burnbox setup --yes` (or install Tart: {TART_INSTALL_CMD}, then: {})",
+                    init_cmd_for(spec.tier)
+                ),
             );
         }
         let base = base_image(spec, config);
@@ -492,7 +525,7 @@ impl HypervisorBackend for TartBackend {
             return PrereqReport::fail(
                 format!("base image '{base}' not installed"),
                 format!(
-                    "download once with explicit confirmation: {} (clones {base} -> {alias})",
+                    "run `burnbox setup --yes` (or download once: {}, clones {base} -> {alias})",
                     init_cmd_for(spec.tier)
                 ),
             );
@@ -502,7 +535,7 @@ impl HypervisorBackend for TartBackend {
                 return PrereqReport::fail(
                     "softnet (Tart packet filter for LAN/metadata blocking)",
                     format!(
-                        "install Softnet (requires macOS 26+): {SOFTNET_INSTALL_CMD} — or use `--tier lite` for Seatbelt-isolated runs"
+                        "run `burnbox setup --yes` (installs Softnet, requires macOS 26+: {SOFTNET_INSTALL_CMD}) — or use `--tier lite` for Seatbelt-isolated runs"
                     ),
                 );
             }
@@ -510,7 +543,7 @@ impl HypervisorBackend for TartBackend {
                 return PrereqReport::fail(
                     "softnet (Tart packet filter for LAN/metadata blocking)",
                     format!(
-                        "Softnet needs root to create its vmnet interface: give it the SUID bit with `{}` (or configure passwordless sudo) — or use `--tier lite` for Seatbelt-isolated runs",
+                        "Softnet needs root to create its vmnet interface: run `burnbox setup --yes`, or give it the SUID bit with `{}` (or configure passwordless sudo) — or use `--tier lite` for Seatbelt-isolated runs",
                         softnet_fix_cmd(&path)
                     ),
                 );
@@ -563,7 +596,7 @@ impl HypervisorBackend for TartBackend {
         match softnet_privilege_state() {
             SoftnetPriv::NotInstalled => {
                 return Err(format!(
-                    "Softnet is required to isolate Tart VM networking (LAN/metadata blocking); install it: {SOFTNET_INSTALL_CMD} (requires macOS 26+)"
+                    "Softnet is required to isolate Tart VM networking (LAN/metadata blocking); run `burnbox setup --yes` or install it: {SOFTNET_INSTALL_CMD} (requires macOS 26+)"
                 ));
             }
             SoftnetPriv::NeedsRoot { path } => {

@@ -228,7 +228,7 @@ pub fn run() -> i32 {
 
     println!(
         "\n{}",
-        ui::dim("Note: Burnbox never escalates privileges and never installs packages. The only sudo call it makes is `sudo -n true`, a non-interactive probe to see whether passwordless sudo is already configured (for Softnet). Suggested fix commands are printed verbatim for you to run.")
+        ui::dim("Note: run/audit/doctor never install anything and never escalate — the only sudo call is `sudo -n true`, a probe for passwordless sudo (Softnet). `burnbox setup --yes` is the one explicit command that runs Homebrew, sudo and tart clone; without --yes it just prints the plan.")
     );
     0
 }

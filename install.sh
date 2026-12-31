@@ -7,10 +7,15 @@
 # Or from anywhere (once the repository is public):
 #   curl -fsSL https://raw.githubusercontent.com/rijan-poudel/Burnbox/main/install.sh | sh
 #
-# Builds `burnbox` from source with Cargo (std-only, no external crates, no CGO,
-# no sudo) and installs the binary into the first writable dir on PATH.
-# Honest by design: it never runs sudo and never silently installs packages —
-# if Rust is missing it prints the exact command for you to run.
+# Add --setup to also prepare the host for Tier 2/3 in the same command
+# (installs Tart + Softnet via Homebrew, sets Softnet's SUID bit with sudo,
+# clones the base image):
+#   sh install.sh --setup
+#
+# Builds `burnbox` from source with Cargo (std-only, no external crates, no CGO).
+# The installer itself never runs sudo and never silently installs packages —
+# if Rust is missing it prints the exact command for you to run. Only the
+# explicit `--setup` flag (or `burnbox setup --yes`) runs brew/sudo.
 set -eu
 
 REPO="${BURNBOX_REPO:-https://github.com/rijan-poudel/Burnbox}"
@@ -79,6 +84,22 @@ case ":$PATH:" in
     *":$PREFIX:"*) ;;
     *) say "  note: add $PREFIX to your PATH:  export PATH=\"$PREFIX:\$PATH\"" ;;
 esac
+
+SETUP=0
+for arg in "$@"; do
+    case "$arg" in
+        --setup) SETUP=1 ;;
+    esac
+done
+if [ "$SETUP" = "1" ]; then
+    say ""
+    say "→ preparing the host for Tier 2/3 (burnbox setup --yes)"
+    # The freshly built binary is authoritative; run it directly so the user
+    # does not need $PREFIX on PATH yet. A non-zero exit from setup must not
+    # abort the installer — the binary is already installed.
+    "$PREFIX/$BIN_NAME" setup --yes || say "  (setup reported problems — re-run 'burnbox setup' for details)"
+fi
+
 say ""
 say "Try it:"
 say "  $BIN_NAME --version"
