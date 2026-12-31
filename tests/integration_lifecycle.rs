@@ -2310,3 +2310,36 @@ fn mcp_stdio_burns_its_own_sandbox_on_eof() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&target);
 }
+
+#[test]
+fn piping_a_listing_into_head_exits_quietly_without_a_broken_pipe_panic() {
+    // Rust ignores SIGPIPE by default, so `burnbox ls | head -1` used to print
+    // "failed printing to stdout: Broken pipe" and panic. A Unix tool should
+    // just die on the closed pipe.
+    let home = unique_tmp("sigpipe-home");
+    // Enough output that the writer outruns `head -1`.
+    for i in 0..40 {
+        write_manifest_raw(&home, &format!("bb-pipe-{i:02}"), 999_999, "kept");
+    }
+    let script = format!(
+        "{} ls | head -1 >/dev/null; echo rc=${{PIPESTATUS:-$?}}",
+        burnbox_bin().display()
+    );
+    let out = Command::new("bash")
+        .args(["-c", &script])
+        .env("BURNBOX_HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stderr.contains("Broken pipe") && !stderr.contains("panicked"),
+        "piping into head must not panic: stderr={stderr:?}"
+    );
+    assert!(
+        stdout.contains("rc="),
+        "the pipeline must finish: stdout={stdout:?} stderr={stderr:?}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}

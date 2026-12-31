@@ -21,6 +21,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Dying quietly on a closed pipe (`burnbox ls | head`) is standard Unix
+    // behaviour; Rust ignores SIGPIPE by default, which would panic instead.
+    run::restore_sigpipe_default();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.iter().any(|a| a == "--version" || a == "-V" || a == "version") {
         println!("burnbox {}", env!("CARGO_PKG_VERSION"));

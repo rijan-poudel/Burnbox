@@ -79,6 +79,16 @@ fn install_signal_handlers() {
     sig::restore_sigpipe_default();
 }
 
+/// Restores the default SIGPIPE disposition for this process.
+///
+/// Rust's runtime ignores SIGPIPE, which turns `burnbox ls | head` (or any
+/// command piped into a short-lived reader) into a "failed printing to stdout:
+/// Broken pipe" panic. Every subcommand should die quietly like a normal Unix
+/// tool when its reader goes away; `main` calls this once at startup.
+pub fn restore_sigpipe_default() {
+    sig::restore_sigpipe_default();
+}
+
 pub fn reset_signal_state() {
     INTERRUPTED.store(false, Ordering::SeqCst);
     SIGNAL_RECEIVED.store(0, Ordering::SeqCst);
