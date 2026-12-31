@@ -594,8 +594,7 @@ mod tests {
     }
 
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        crate::test_env::lock()
     }
 
     /// Runs `f` with BURNBOX_HOME pointing at a fresh temp dir.

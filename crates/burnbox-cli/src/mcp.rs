@@ -1515,11 +1515,11 @@ mod tests {
         Json::parse(raw).unwrap()
     }
 
-    /// Tests that set `BURNBOX_HOME` must not run concurrently: it is
-    /// process-global, and one test's temp home would hide another's manifests.
+    /// Tests that set `BURNBOX_HOME` must not run concurrently with ANY other
+    /// test that sets a process-global env var (warm pool, bench, …): Rust runs
+    /// all unit tests of this binary in one process, so the lock is crate-wide.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+        crate::test_env::lock()
     }
 
     fn tmp_home(tag: &str) -> PathBuf {

@@ -350,16 +350,11 @@ mod tests {
     #[test]
     fn bench_run_on_the_mock_backend_reports_every_phase() {
         // The mock backend needs no hypervisor, so this runs everywhere.
-        // Env is process-global: poll briefly if another test is flipping it.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            std::env::set_var("BURNBOX_USE_MOCK", "1");
-            if std::env::var("BURNBOX_USE_MOCK").ok().as_deref() == Some("1") {
-                break;
-            }
-            let _ = Instant::now() > deadline;
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        // `BURNBOX_USE_MOCK` is process-global: take the crate-wide env lock and
+        // restore the previous value.
+        let _guard = crate::test_env::lock();
+        let prev = std::env::var_os("BURNBOX_USE_MOCK");
+        std::env::set_var("BURNBOX_USE_MOCK", "1");
         let cfg = Config::builtin();
         let b = bench_run(Tier::Lite, false, &cfg).expect("bench");
         let labels: Vec<&str> = b.phases.iter().map(|p| p.label).collect();
@@ -377,5 +372,9 @@ mod tests {
         assert!(text.contains("total"), "{text}");
         assert!(text.contains("exec #1"), "{text}");
         assert_eq!(b.path, "cold");
+        match prev {
+            Some(p) => std::env::set_var("BURNBOX_USE_MOCK", p),
+            None => std::env::remove_var("BURNBOX_USE_MOCK"),
+        }
     }
 }

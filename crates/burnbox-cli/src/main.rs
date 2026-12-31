@@ -635,3 +635,16 @@ fn dir_size(path: &Path) -> u64 {
     }
     total
 }
+
+/// Crate-wide lock for tests that mutate process-global environment variables
+/// (`BURNBOX_HOME`, `BURNBOX_USE_MOCK`, …). Rust runs all unit tests of a
+/// binary in ONE process on many threads, so a per-module mutex does not stop
+/// a `warm` test from observing an `mcp` test's temp home (or vice versa).
+/// Every such test takes this single lock.
+#[cfg(test)]
+pub(crate) mod test_env {
+    pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
