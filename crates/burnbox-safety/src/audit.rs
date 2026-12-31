@@ -22,15 +22,18 @@ fn gateway_caveat(caps: &BackendCaps) -> &'static str {
 }
 
 /// The actionable fix when egress is not enforced: prefer the backend's own
-/// prereq hint when it is about Softnet's root requirement (already installed,
-/// just missing the SUID bit), else the install command.
+/// prereq hint (it already points at `burnbox setup --yes` and carries the
+/// SUID fix when Softnet is installed), else the install command.
 fn softnet_fix(prereqs: &PrereqReport) -> String {
     for hint in &prereqs.hints {
         if hint.contains("SUID") || hint.contains("passwordless sudo") {
             return hint.clone();
         }
     }
-    format!("install Softnet: {SOFTNET_INSTALL}")
+    if let Some(hint) = prereqs.hints.iter().find(|h| h.contains("burnbox setup")) {
+        return hint.clone();
+    }
+    format!("run `burnbox setup --yes` or install Softnet: {SOFTNET_INSTALL}")
 }
 
 pub fn evaluate(

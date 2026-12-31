@@ -35,6 +35,7 @@ burnbox/
 │   └── burnbox-cli/            # package; produces the single static `burnbox` binary (`[[bin]] name = "burnbox"`)
 │       ├── cli.rs              # dependency-free argument parser
 │       ├── run.rs              # lifecycle orchestrator + signal traps + cleanup guard
+│       ├── setup.rs            # `burnbox setup`: the one explicit brew/sudo/tart-clone path
 │       ├── state.rs            # PID-locked manifests + orphan reaper
 │       ├── doctor.rs           # environment diagnostics
 │       ├── ui.rs               # colored receipt, port lines, NO_COLOR-aware

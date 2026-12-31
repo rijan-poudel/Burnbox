@@ -3,6 +3,7 @@
 
 mod cli;
 mod doctor;
+mod setup;
 mod run;
 mod state;
 mod ui;
@@ -37,6 +38,7 @@ fn main() -> ExitCode {
         cli::Command::Run(args) => run::cmd_run(&args),
         cli::Command::Audit(args) => run::cmd_audit(&args),
         cli::Command::Init(args) => cmd_init(&args),
+        cli::Command::Setup(args) => setup::cmd_setup(&args),
         cli::Command::Doctor => doctor::run(),
         cli::Command::Ls => cmd_ls(),
         cli::Command::Ports(id) => cmd_ports(id.as_deref()),
@@ -57,6 +59,10 @@ fn cmd_init(args: &cli::InitArgs) -> i32 {
 
     println!("{}", ui::bold("burnbox init — one-time base image setup"));
     println!("  This never escalates privileges and never installs packages for you.");
+    println!(
+        "  For the whole host setup in one command (Tart + Softnet + base image): {}",
+        ui::cyan("burnbox setup --yes")
+    );
     println!();
 
     if want_linux {

@@ -6,6 +6,7 @@ use burnbox_core::types::{NetMode, Profile, Tier};
 pub enum Command {
     Run(RunArgs),
     Init(InitArgs),
+    Setup(SetupArgs),
     Audit(AuditArgs),
     Doctor,
     Ls,
@@ -51,6 +52,14 @@ pub struct InitArgs {
     pub confirm: bool,
 }
 
+/// `burnbox setup`: the one explicit command allowed to run Homebrew installs,
+/// `sudo chown/chmod` (Softnet's SUID bit) and `tart clone`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SetupArgs {
+    pub tier: Option<String>,
+    pub confirm: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AuditArgs {
     pub target: Option<String>,
@@ -88,6 +97,10 @@ USAGE:
     burnbox audit [TARGET] [OPTIONS]    Pre-flight PASS/WARN/FAIL security receipt
     burnbox init [--tier linux|macos|all] [--yes]
                                         One-time base image setup with disk-size confirmation
+    burnbox setup [--tier linux|macos|all] [--yes]
+                                        One-time host setup: install Tart + Softnet (Homebrew),
+                                        set Softnet's SUID bit (sudo), clone the base image.
+                                        Prints the plan first; --yes executes it.
     burnbox doctor                      Check hardware, backends, disk, permissions
     burnbox ls                          List active/kept sandboxes and disk usage
     burnbox ports [RUN_ID]              Live forwarded localhost URLs
@@ -160,6 +173,7 @@ pub fn parse(argv: &[String]) -> Result<Command, String> {
         "run" => parse_run(rest).map(Command::Run),
         "audit" => parse_audit(rest).map(Command::Audit),
         "init" => parse_init(rest).map(Command::Init),
+        "setup" => parse_setup(rest).map(Command::Setup),
         "doctor" => Ok(Command::Doctor),
         "ls" | "list" => Ok(Command::Ls),
         "ports" => Ok(Command::Ports(rest.first().cloned())),
@@ -328,6 +342,30 @@ fn parse_init(args: &[String]) -> Result<InitArgs, String> {
     Ok(out)
 }
 
+fn parse_setup(args: &[String]) -> Result<SetupArgs, String> {
+    let mut out = SetupArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--tier" => {
+                let v = needs_value("--tier", args, &mut i)?;
+                match v.to_ascii_lowercase().as_str() {
+                    "linux" | "macos" | "all" => out.tier = Some(v.to_ascii_lowercase()),
+                    other => {
+                        return Err(format!(
+                            "invalid --tier '{other}' for setup (expected linux|macos|all)"
+                        ))
+                    }
+                }
+            }
+            "--yes" | "-y" => out.confirm = true,
+            other => return Err(format!("unknown setup option '{other}'")),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
 fn parse_pull(args: &[String]) -> Result<PullArgs, String> {
     let mut out = PullArgs::default();
     let mut positionals = Vec::new();
@@ -410,6 +448,22 @@ mod tests {
         assert!(parse(&v(&["run", "--unknown"])).is_err());
         assert!(parse(&v(&["init", "--tier", "windows"])).is_err());
         assert!(parse(&v(&["run", "a", "b"])).is_err());
+    }
+
+    #[test]
+    fn parses_setup_flags() {
+        let Command::Setup(s) = parse(&v(&["setup"])).unwrap() else {
+            panic!("expected setup command");
+        };
+        assert_eq!(s.tier, None);
+        assert!(!s.confirm);
+        let Command::Setup(s) = parse(&v(&["setup", "--tier", "all", "--yes"])).unwrap() else {
+            panic!("expected setup command");
+        };
+        assert_eq!(s.tier.as_deref(), Some("all"));
+        assert!(s.confirm);
+        assert!(parse(&v(&["setup", "--tier", "windows"])).is_err());
+        assert!(parse(&v(&["setup", "--bogus"])).is_err());
     }
 
     #[test]

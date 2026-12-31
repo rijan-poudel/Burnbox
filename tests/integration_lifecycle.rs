@@ -944,6 +944,48 @@ fn cli_init_hint_names_live_tart_tap_and_never_the_dead_one() {
 }
 
 // ---------------------------------------------------------------------------
+// 10b. `burnbox setup` is explicit, printed first, and never runs on plan-only
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_setup_prints_a_plan_and_never_executes_without_yes() {
+    let home = unique_tmp("setup-home");
+    let out = Command::new(burnbox_bin())
+        .args(["setup", "--tier", "linux"])
+        .env("BURNBOX_HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if cfg!(target_os = "macos") {
+        // Plan-only: either there is nothing to do, or it prints the plan and
+        // tells the user to re-run with --yes. It must never print a `$ ...`
+        // execution line without --yes.
+        assert!(
+            stdout.contains("Remaining steps") || stdout.contains("already set up"),
+            "expected a plan or a ready message: {stdout}{stderr}"
+        );
+        assert!(
+            !stdout.contains("$ "),
+            "plan-only setup must not execute anything: {stdout}"
+        );
+        if stdout.contains("Remaining steps") {
+            assert!(
+                stdout.contains("burnbox setup --yes"),
+                "must point at the --yes re-run: {stdout}"
+            );
+        }
+    } else {
+        assert!(
+            stdout.contains("macOS-only in Phase 1"),
+            "off macOS setup must say Tier 2/3 is macOS-only: {stdout}{stderr}"
+        );
+    }
+    let _ = fs::remove_dir_all(&home);
+}
+
+// ---------------------------------------------------------------------------
 // 11. Real CLI lifecycle: boot, signal cleanup, burn
 // ---------------------------------------------------------------------------
 

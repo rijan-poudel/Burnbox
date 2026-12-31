@@ -37,10 +37,15 @@ burnbox audit ./dirty-repo
 an argument unless `setopt interactive_comments` is on, so comments inside a
 pasted block become arguments to the command.)
 
-Tier 2/3 (the Linux VM behind `--open` / `--cmd`) also needs **Softnet** plus
-its root setup — see [Tier 2/3 egress needs Softnet](#security-model) — and a
-base image from `burnbox init`. `burnbox doctor` tells you exactly what is
-missing and the command to fix it.
+Tier 2/3 (the Linux VM behind `--open` / `--cmd`) needs Tart, **Softnet** plus
+its root setup, and a base image. All of it is one command:
+
+```sh
+burnbox setup --yes
+```
+
+It prints the plan first and only executes when you pass `--yes`. `burnbox
+doctor` shows what is still missing.
 
 ---
 
@@ -148,9 +153,16 @@ gh repo clone rijan-poudel/Burnbox && cd Burnbox && sh install.sh
 gh api repos/rijan-poudel/Burnbox/contents/install.sh -H "Accept: application/vnd.github.raw" | sh
 ```
 
-The installer is honest by design: it **never runs `sudo`** and **never silently
-installs packages**. If `cargo` or `git` is missing it stops and tells you what to
-install. Requires Rust 1.88+.
+The installer is honest by design: by default it **never runs `sudo`** and
+**never silently installs packages**. If `cargo` or `git` is missing it stops and
+tells you what to install. Requires Rust 1.88+.
+
+To install *and* prepare the host for Tier 2/3 in one command (Tart + Softnet
+via Homebrew, Softnet's SUID bit via `sudo`, the base image):
+
+```sh
+sh install.sh --setup
+```
 
 ---
 
@@ -193,6 +205,9 @@ burnbox run [target]                    Auto-route tier, audit, boot, auto-local
                                         Auto-detected from package.json when omitted.
   --env KEY=VAL                         Pass an explicit safe env var
 
+burnbox setup [--tier linux|macos|all]  One-time host setup: brew install Tart + Softnet,
+                                        set Softnet's SUID bit (sudo), clone the base image.
+                                        Prints the plan; --yes executes it.
 burnbox init [--tier linux|macos|all]   One-time base image setup with disk-size confirmation
 burnbox audit [target]                  Pre-flight PASS/WARN/FAIL security receipt
 burnbox doctor                          Check hardware, Apple Silicon gen, backends, disk, perms
@@ -227,17 +242,15 @@ burnbox gc                              Reap orphaned/crashed sandboxes
 - **Capability-scoped egress.** HTTP/CONNECT proxy requires a per-run CSPRNG token (32 bytes from `/dev/urandom`, fail-closed — never a weak fallback). Read-only allowlisted domains allow `GET`/`HEAD` only; mutations need `--allow-upload <domain>`. Private/LAN/loopback/metadata/CGNAT CIDRs are always blocked — including IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`) which is unwrapped before matching. DNS is resolved once inside the proxy with every returned IP validated before dialing (DNS-rebinding defense). Sandboxed tools find the proxy through injected `HTTP_PROXY`/`HTTPS_PROXY` (`http://<per-run-token>@host:port`, which curl/npm/pip/git turn into `Proxy-Authorization: Basic`).
 - **Tier 2/3 egress needs Softnet.** A Tart VM's NIC is filtered by **Softnet** (`tart run --net-softnet`), which drops every non-global IPv4 destination — LAN, link-local/metadata (`169.254.169.254`), CGNAT — and, for `--net none`, blocks `0.0.0.0/0` outright. The capability proxy listens on the VM's gateway IP (the one host address Softnet keeps reachable) with a per-run token. Without Softnet the audit reports `[FAIL] Egress` and refuses to boot — it never claims containment it cannot enforce.
 
-  Softnet needs **root** to create its `vmnet` interface and tune DHCP: its README requires either a **SUID bit on the binary** or **passwordless sudo**. Burnbox checks both up front (in `audit`, `doctor`, and `run`) and prints the exact fix rather than failing at boot. Two steps, run once by you:
+  Softnet needs **root** to create its `vmnet` interface and tune DHCP: its README requires either a **SUID bit on the binary** or **passwordless sudo**. Burnbox checks both up front (in `audit`, `doctor`, and `run`) and fails closed with the exact fix rather than mid-boot. One command does all of it (Tart, Softnet, the SUID bit, the base image):
 
   ```sh
-  brew install openai/tools/softnet
-  sudo chown root:wheel "$(which softnet)"
-  sudo chmod u+s "$(which softnet)"
+  burnbox setup --yes
   ```
 
-  `burnbox doctor` shows `softnet found (ready)` when the `setuid` bit is set (or `sudo -n true` succeeds), and `softnet found, but cannot get root` with the fix command otherwise. Requires macOS 26 (Tahoe).
+  Without `--yes` it prints the plan only. `burnbox setup` is the one command that may run Homebrew, `sudo` (for Softnet's SUID bit) and `tart clone`; every other command is read-only and just prints what to run. `burnbox doctor` shows `softnet found (ready)` when the `setuid` bit is set (or `sudo -n true` succeeds), and `softnet found, but cannot get root` with the fix otherwise. Requires macOS 26 (Tahoe).
 - **Fail closed.** If any isolation invariant fails (missing backend, bad envelope, unsafe host bind), Burnbox refuses to boot with a clear receipt rather than degrading silently.
-- **Never escalates, never silent installs.** When something is missing (e.g. `tart`, `bwrap`, Softnet's SUID bit), Burnbox prints the exact command for *you* to run. Its only `sudo` call is `sudo -n true` — a non-interactive probe to detect whether passwordless sudo is already configured (one of Softnet's two supported root paths).
+- **Never escalates implicitly, never silent installs.** `run`/`audit`/`doctor` only print the exact command for *you* to run (their only `sudo` call is `sudo -n true`, a non-interactive probe for passwordless sudo). The single command that may run Homebrew, `sudo` and `tart clone` is `burnbox setup --yes` — printed as a plan first, executed only on that explicit flag.
 - **Host-side resource ceilings.** vCPU, RAM, sparse-disk, and proxy connection caps are enforced on the host — never trusted to guest cgroups alone.
 - **Symlink-fenced deletion** on the host (`remove_under` canonicalizes and blocks `.`, `..`, root itself, and escapes).
 
