@@ -179,6 +179,7 @@ RUN OPTIONS:
     --profile web|api|android|macos|interview|agent
     --net allowlist|nat|none            Default: allowlist (LAN/loopback/metadata always blocked)
     --allow DOMAIN                      Allow additional read-only (GET/HEAD) domain
+                                        (bare host, `*.wildcard`, or a pasted URL)
     --allow-upload DOMAIN               Allow POST/PUT/PATCH/DELETE to a specific domain
     --gpu                               Request virtio-gpu/Venus acceleration (Tier 2)
     --clipboard off|on                  Default: off
