@@ -101,28 +101,10 @@ pub fn is_blocked_ip(ip: &IpAddr) -> bool {
 }
 
 /// Strips an optional `:port` or `[ipv6]:port` suffix and normalizes casing.
-pub fn normalize_host(raw: &str) -> Result<String, String> {
-    let s = raw.trim();
-    if s.is_empty() || s.contains(char::is_whitespace) {
-        return Err(format!("invalid host '{raw}'"));
-    }
-    let host = if let Some(rest) = s.strip_prefix('[') {
-        let end = rest.find(']').ok_or_else(|| format!("invalid IPv6 host '{raw}'"))?;
-        &rest[..end]
-    } else if s.starts_with("http://") || s.starts_with("https://") {
-        let after = s.split_once("://").unwrap().1;
-        after.split('/').next().unwrap_or("")
-    } else if s.matches(':').count() == 1 {
-        s.rsplit_once(':').unwrap().0
-    } else {
-        s
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    if host.is_empty() {
-        return Err(format!("empty host in '{raw}'"));
-    }
-    Ok(host)
-}
+///
+/// The implementation lives in `burnbox_core::profiles` so `--allow` patterns
+/// and the proxy's request host are normalized by the exact same code.
+pub use burnbox_core::profiles::normalize_host;
 
 #[derive(Debug, Clone)]
 pub struct EgressPolicy {
@@ -596,6 +578,31 @@ mod tests {
             "test-token".into(),
             None,
         )
+    }
+
+    #[test]
+    fn normalize_host_strips_ports_from_bare_hosts_urls_and_ipv6() {
+        assert_eq!(normalize_host("Example.COM").unwrap(), "example.com");
+        assert_eq!(normalize_host("example.com.").unwrap(), "example.com");
+        assert_eq!(normalize_host("example.com:8443").unwrap(), "example.com");
+        assert_eq!(normalize_host("https://example.com").unwrap(), "example.com");
+        // A URL with an explicit port must yield the host only, not `host:port`.
+        assert_eq!(
+            normalize_host("https://example.com:8443/path?q=1").unwrap(),
+            "example.com"
+        );
+        assert_eq!(normalize_host("http://example.com/x").unwrap(), "example.com");
+        // IPv6 literals (bracketed, with or without a port) stay intact.
+        assert_eq!(normalize_host("[2606:4700:4700::1111]").unwrap(), "2606:4700:4700::1111");
+        assert_eq!(
+            normalize_host("[2606:4700:4700::1111]:443").unwrap(),
+            "2606:4700:4700::1111"
+        );
+        // Bare IPv6 (multiple colons) is not mistaken for host:port.
+        assert_eq!(normalize_host("2606:4700:4700::1111").unwrap(), "2606:4700:4700::1111");
+        assert!(normalize_host("").is_err());
+        assert!(normalize_host("bad host").is_err());
+        assert!(normalize_host("[not-closed").is_err());
     }
 
     #[test]
