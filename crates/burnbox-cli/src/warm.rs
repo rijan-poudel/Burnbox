@@ -393,8 +393,14 @@ pub fn reap_warm() -> WarmReapReport {
             report.live.push(m.id.clone());
             continue;
         }
-        if let Err(e) = stop_and_delete_vm(&m.vm_name()) {
-            report.errors.push(e);
+        // A mock pool entry has no VM: only its files are reaped.
+        if m.backend != "mock" {
+            if let Err(e) = stop_and_delete_vm(&m.vm_name()) {
+                // The VM may still exist; keep the manifest so a later gc (with
+                // tart present) can finish the delete instead of leaking it.
+                report.errors.push(e);
+                continue;
+            }
         }
         if let Err(e) = remove_warm_workdir(&m) {
             report.errors.push(format!("{}: {e}", m.workdir.display()));
@@ -746,19 +752,72 @@ mod tests {
     #[test]
     fn gc_reaps_warm_manifests_whose_vm_is_gone_and_keeps_live_ones() {
         let _guard = env_lock();
-        with_home("gc", |_| {
-            // No `tart` in the test environment => no VM can answer => every
-            // manifest is an orphan. (A live VM is covered by the integration
-            // test with a `tart` shim on PATH.)
-            let m = sample("warm-gone0001", WarmStatus::Ready, NetMode::None);
-            fs::create_dir_all(&m.workdir).unwrap();
-            fs::write(m.workdir.join("tart-run.log"), "log").unwrap();
-            save_warm_manifest(&m).unwrap();
+        with_home("gc", |home| {
+            // A stand-in `tart` on PATH: `ip ... --wait` fails for the dead VM
+            // (so it is an orphan) and succeeds for the live one.
+            let bin = home.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let shim = bin.join("tart");
+            fs::write(
+                &shim,
+                "#!/bin/sh\nif [ \"$1\" = ip ]; then case \"$2\" in *live00001*) exit 0;; esac; exit 1; fi\nexit 0\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let old_path = std::env::var("PATH").unwrap_or_default();
+            std::env::set_var("PATH", format!("{}:{old_path}", bin.display()));
+
+            let gone = sample("warm-gone0001", WarmStatus::Ready, NetMode::None);
+            fs::create_dir_all(&gone.workdir).unwrap();
+            fs::write(gone.workdir.join("tart-run.log"), "log").unwrap();
+            save_warm_manifest(&gone).unwrap();
+            let live = sample("warm-live00001", WarmStatus::Ready, NetMode::None);
+            fs::create_dir_all(&live.workdir).unwrap();
+            save_warm_manifest(&live).unwrap();
+
             let report = reap_warm();
             assert_eq!(report.reaped, vec!["warm-gone0001".to_string()]);
+            assert_eq!(report.live, vec!["warm-live00001".to_string()]);
             assert!(!manifest_path("warm-gone0001").unwrap().exists());
-            assert!(!m.workdir.exists());
-            assert!(list_warm().is_empty());
+            assert!(!gone.workdir.exists());
+            assert!(manifest_path("warm-live00001").unwrap().exists());
+            std::env::set_var("PATH", old_path);
+        });
+    }
+
+    #[test]
+    fn gc_keeps_a_warm_manifest_when_tart_cannot_delete_the_vm() {
+        let _guard = env_lock();
+        with_home("gc-fail", |home| {
+            // tart is present but `delete` fails: the manifest must survive so
+            // the next gc retries instead of leaking the VM.
+            let bin = home.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let shim = bin.join("tart");
+            fs::write(
+                &shim,
+                "#!/bin/sh\nif [ \"$1\" = ip ]; then exit 1; fi\nif [ \"$1\" = delete ]; then echo busy >&2; exit 1; fi\nexit 0\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let old_path = std::env::var("PATH").unwrap_or_default();
+            std::env::set_var("PATH", format!("{}:{old_path}", bin.display()));
+            let m = sample("warm-stuck001", WarmStatus::Ready, NetMode::None);
+            fs::create_dir_all(&m.workdir).unwrap();
+            save_warm_manifest(&m).unwrap();
+            let report = reap_warm();
+            assert!(report.reaped.is_empty(), "must not claim a reaped VM: {:?}", report.reaped);
+            assert!(!report.errors.is_empty(), "must report the failed delete");
+            assert!(manifest_path("warm-stuck001").unwrap().exists());
+            std::env::set_var("PATH", old_path);
         });
     }
 
