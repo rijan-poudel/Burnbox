@@ -150,42 +150,46 @@ pub fn bench_run(tier: Tier, warm_path: bool, config: &Config) -> Result<RunBenc
     );
     phases.push(Phase { label: "audit (plan)", ms: t.elapsed().as_millis() });
 
-    // Warm claim, if asked and available.
+    // Warm claim, if asked and available. This is the SAME claim path
+    // `burnbox run` uses, for both the Tart and the mock backend: it only
+    // succeeds when a pooled `burnbox warm` VM really exists on disk (for the
+    // mock backend the pool entry is claimed and its VM adopted in-process).
     let mut claimed = None;
     let t = Instant::now();
     if warm_path {
-        if mock {
-            // The deterministic mock backend is in-process: "claiming" a warm
-            // VM is `adopt_warm` on a fresh handle (no VM was ever booted).
-            if let Ok(h) = backend.create_instance(&spec, config) {
-                let _ = backend.adopt_warm(&h);
-                phases.push(Phase {
-                    label: "claim (warm)",
-                    ms: t.elapsed().as_millis(),
-                });
-                phases.push(Phase { label: "boot/ready", ms: 0 });
-                phases.push(Phase { label: "sync_in (empty)", ms: 0 });
-                let (exec_ms, _code) = exec_once(&backend, &h);
-                phases.push(Phase { label: "exec #1", ms: exec_ms });
-                let t2 = Instant::now();
-                let _ = backend.destroy(&h);
-                phases.push(Phase { label: "burn", ms: t2.elapsed().as_millis() });
-                let _ = std::fs::remove_dir_all(&workdir);
-                return Ok(RunBench {
-                    path: "warm",
-                    tier: tier.as_str().into(),
-                    phases,
-                });
-            }
+        // A pooled VM was warmed in its own net posture (default allowlist);
+        // claim in THAT posture rather than the bench's offline spec posture.
+        let claim_net = crate::warm::list_warm()
+            .into_iter()
+            .find(|m| m.tier == tier && m.backend == backend.id())
+            .map(|m| m.net)
+            .unwrap_or(spec.net_mode);
+        claimed = crate::warm::try_claim(&id, tier, claim_net, backend.id());
+        if let Some(c) = &claimed {
+            // Register the claimed VM with the backend (mock: adopts the
+            // pooled instance; tart: no-op, the VM is already running).
+            let mut meta = std::collections::BTreeMap::new();
+            meta.insert("workspace".into(), "/workspace".into());
+            meta.insert("warm_pool_id".into(), c.pool_id.clone());
+            let h = burnbox_backend::traits::InstanceHandle {
+                id: id.clone(),
+                backend: backend.id().into(),
+                workdir: workdir.clone(),
+                vm_name: Some(format!("burnbox-{}", c.pool_id)),
+                pid: None,
+                guest_ip: c.guest_ip.parse().ok(),
+                meta,
+            };
+            let _ = backend.adopt_warm(&h);
+            phases.push(Phase {
+                label: "claim (warm)",
+                ms: t.elapsed().as_millis(),
+            });
         } else {
-            claimed = crate::warm::try_claim(&id, tier, spec.net_mode, backend.id());
-        }
-        if claimed.is_none() {
             phases.push(Phase { label: "claim (miss)", ms: t.elapsed().as_millis() });
         }
     }
     let handle = if let Some(c) = &claimed {
-        phases.push(Phase { label: "claim (warm)", ms: t.elapsed().as_millis() });
         let mut meta = std::collections::BTreeMap::new();
         meta.insert("workspace".into(), "/workspace".into());
         meta.insert("warm_pool_id".into(), c.pool_id.clone());
@@ -345,6 +349,60 @@ mod tests {
     fn proxy_roundtrip_is_measured_through_the_real_portmap() {
         let ms = proxy_roundtrip_ms(5).expect("round-trip");
         assert!((0.0..5000.0).contains(&ms), "unreasonable round-trip: {ms}ms");
+    }
+
+    #[test]
+    fn bench_warm_path_is_only_reported_when_a_pooled_vm_is_really_claimed() {
+        let _guard = crate::test_env::lock();
+        let prev_mock = std::env::var_os("BURNBOX_USE_MOCK");
+        let prev_home = std::env::var_os("BURNBOX_HOME");
+        // Never touch the real ~/.burnbox: use a fresh temp home for the pool.
+        let home = std::env::temp_dir().join(format!("bb-bench-warm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("BURNBOX_USE_MOCK", "1");
+        std::env::set_var("BURNBOX_HOME", &home);
+        let cfg = Config::builtin();
+        // No pool entry: the warm request must fall back to the cold path (no
+        // fabricated "warm" section).
+        let b = bench_run(Tier::Linux, true, &cfg).expect("bench");
+        assert_eq!(b.path, "cold", "empty pool must not report a warm path");
+
+        // With a pooled mock VM (the same shape `burnbox warm` writes), the
+        // claim succeeds, the phases are labelled warm, and the entry is used.
+        let id = "warm-bench001";
+        let m = burnbox_core::types::WarmManifest {
+            id: id.into(),
+            tier: Tier::Linux,
+            backend: "mock".into(),
+            net: NetMode::None,
+            pid: std::process::id(),
+            created_at: burnbox_core::util::now_iso8601(),
+            status: burnbox_core::types::WarmStatus::Ready,
+            workdir: burnbox_core::types::default_warm_workdir(id).unwrap(),
+            claimed_by: None,
+        };
+        std::fs::create_dir_all(&m.workdir).unwrap();
+        let dir = m.workdir.parent().unwrap().to_path_buf();
+        std::fs::write(dir.join(format!("{id}.json")), m.to_json()).unwrap();
+        let b = bench_run(Tier::Linux, true, &cfg).expect("bench");
+        assert_eq!(b.path, "warm", "a real pool entry must be claimed: {:?}", b.phases);
+        assert!(
+            b.phases.iter().any(|p| p.label == "claim (warm)"),
+            "warm phases: {:?}",
+            b.phases.iter().map(|p| p.label).collect::<Vec<_>>()
+        );
+        // The bench consumed the pool entry (claimed + burned): no manifest left.
+        assert!(!dir.join(format!("{id}.json")).exists());
+        let _ = std::fs::remove_dir_all(&home);
+        match prev_mock {
+            Some(p) => std::env::set_var("BURNBOX_USE_MOCK", p),
+            None => std::env::remove_var("BURNBOX_USE_MOCK"),
+        }
+        match prev_home {
+            Some(p) => std::env::set_var("BURNBOX_HOME", p),
+            None => std::env::remove_var("BURNBOX_HOME"),
+        }
     }
 
     #[test]
