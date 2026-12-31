@@ -46,7 +46,7 @@ fn main() -> ExitCode {
         cli::Command::Init(args) => cmd_init(&args),
         cli::Command::Setup(args) => setup::cmd_setup(&args),
         cli::Command::Doctor => doctor::run(),
-        cli::Command::Ls => cmd_ls(),
+        cli::Command::Ls(args) => cmd_ls(&args),
         cli::Command::Ports(id) => cmd_ports(id.as_deref()),
         cli::Command::Diff(id) => cmd_diff(id.as_deref()),
         cli::Command::Pull(args) => cmd_pull(&args),
@@ -186,7 +186,66 @@ fn cmd_init(args: &cli::InitArgs) -> i32 {
     rc
 }
 
-fn cmd_ls() -> i32 {
+/// `burnbox ls --json`: one JSON object for scripts and agents.
+///
+/// Shape: `{"sandboxes":[{id,status,tier,pid,alive,disk_bytes,target,backend}],
+/// "warm_pool":[{id,status,tier,net,alive,vm_name}],"state_bytes":N,
+/// "backups_bytes":N,"home":"..."}`.
+fn print_ls_json(manifests: &[RunManifest]) -> i32 {
+    use burnbox_core::util::Json;
+    use std::collections::BTreeMap;
+    let mut sandboxes = Vec::new();
+    for m in manifests {
+        let mut o = BTreeMap::new();
+        o.insert("id".into(), Json::Str(m.id.clone()));
+        o.insert("status".into(), Json::Str(m.status.to_string()));
+        o.insert("tier".into(), Json::Str(m.tier.as_str().into()));
+        o.insert("backend".into(), Json::Str(m.backend.clone()));
+        o.insert("pid".into(), Json::Num(m.pid as i64));
+        o.insert(
+            "alive".into(),
+            Json::Bool(m.status == RunStatus::Running && state::pid_alive(m.pid)),
+        );
+        o.insert("disk_bytes".into(), Json::Num(dir_size(&m.workdir) as i64));
+        o.insert("target".into(), Json::Str(m.target.display().to_string()));
+        o.insert("keep".into(), Json::Bool(m.keep));
+        if let Some(parent) = &m.parent {
+            o.insert("parent".into(), Json::Str(parent.clone()));
+        }
+        sandboxes.push(Json::Obj(o));
+    }
+    let mut pool = Vec::new();
+    for w in warm::list_warm() {
+        let mut o = BTreeMap::new();
+        o.insert("id".into(), Json::Str(w.id.clone()));
+        o.insert("status".into(), Json::Str(w.status.to_string()));
+        o.insert("tier".into(), Json::Str(w.tier.as_str().into()));
+        o.insert("net".into(), Json::Str(w.net.as_str().into()));
+        o.insert("backend".into(), Json::Str(w.backend.clone()));
+        o.insert("alive".into(), Json::Bool(warm::warm_vm_alive(&w)));
+        o.insert("vm_name".into(), Json::Str(w.vm_name()));
+        pool.push(Json::Obj(o));
+    }
+    let (state_bytes, backups_bytes) = match burnbox_home() {
+        Ok(home) => (
+            dir_size(&home.join("state").join("runs")) as i64,
+            dir_size(&home.join("backups")) as i64,
+        ),
+        Err(_) => (0, 0),
+    };
+    let mut root = BTreeMap::new();
+    root.insert("sandboxes".into(), Json::Arr(sandboxes));
+    root.insert("warm_pool".into(), Json::Arr(pool));
+    root.insert("state_bytes".into(), Json::Num(state_bytes));
+    root.insert("backups_bytes".into(), Json::Num(backups_bytes));
+    if let Ok(home) = burnbox_home() {
+        root.insert("home".into(), Json::Str(home.display().to_string()));
+    }
+    println!("{}", Json::Obj(root).to_json_string());
+    0
+}
+
+fn cmd_ls(args: &cli::LsArgs) -> i32 {
     let manifests = match state::list_manifests() {
         Ok(m) => m,
         Err(e) => {
@@ -194,6 +253,9 @@ fn cmd_ls() -> i32 {
             return 1;
         }
     };
+    if args.json {
+        return print_ls_json(&manifests);
+    }
     println!("{}", ui::bold("Sandboxes"));
     if manifests.is_empty() {
         println!("  (none) — start one with `burnbox run <target>`");

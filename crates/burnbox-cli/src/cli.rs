@@ -9,7 +9,7 @@ pub enum Command {
     Setup(SetupArgs),
     Audit(AuditArgs),
     Doctor,
-    Ls,
+    Ls(LsArgs),
     Ports(Option<String>),
     Diff(Option<String>),
     Pull(PullArgs),
@@ -84,6 +84,12 @@ pub struct AuditArgs {
     pub fast: bool,
 }
 
+/// `burnbox ls [--json]`: human table by default, machine-readable with `--json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LsArgs {
+    pub json: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PullArgs {
     pub run_id: Option<String>,
@@ -156,7 +162,7 @@ USAGE:
                                         set Softnet's SUID bit (sudo), clone the base image.
                                         Prints the plan first; --yes executes it.
     burnbox doctor                      Check hardware, backends, disk, permissions
-    burnbox ls                          List active/kept sandboxes and disk usage
+    burnbox ls [--json]                 List active/kept sandboxes, warm pool and disk usage
     burnbox ports [RUN_ID]              Live forwarded localhost URLs
     burnbox diff [RUN_ID]               Unified diff of changes made inside the sandbox
     burnbox pull [RUN_ID] [SUBPATH] [--force] [--dry-run]
@@ -260,7 +266,7 @@ pub fn parse(argv: &[String]) -> Result<Command, String> {
         "init" => parse_init(rest).map(Command::Init),
         "setup" => parse_setup(rest).map(Command::Setup),
         "doctor" => Ok(Command::Doctor),
-        "ls" | "list" => Ok(Command::Ls),
+        "ls" | "list" => parse_ls(rest).map(Command::Ls),
         "ports" => Ok(Command::Ports(rest.first().cloned())),
         "diff" => Ok(Command::Diff(rest.first().cloned())),
         "pull" => parse_pull(rest).map(Command::Pull),
@@ -466,6 +472,21 @@ fn parse_setup(args: &[String]) -> Result<SetupArgs, String> {
             other => return Err(format!("unknown setup option '{other}'")),
         }
         i += 1;
+    }
+    Ok(out)
+}
+
+fn parse_ls(args: &[String]) -> Result<LsArgs, String> {
+    let mut out = LsArgs::default();
+    for arg in args {
+        match arg.as_str() {
+            "--json" => out.json = true,
+            "-h" | "--help" => return Err("usage: burnbox ls [--json]".into()),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown ls option '{other}'"));
+            }
+            other => return Err(format!("unexpected ls argument '{other}'")),
+        }
     }
     Ok(out)
 }
@@ -863,7 +884,14 @@ mod tests {
     #[test]
     fn parses_subcommands() {
         assert_eq!(parse(&v(&["doctor"])).unwrap(), Command::Doctor);
-        assert_eq!(parse(&v(&["ls"])).unwrap(), Command::Ls);
+        assert_eq!(parse(&v(&["ls"])).unwrap(), Command::Ls(LsArgs { json: false }));
+        assert_eq!(
+            parse(&v(&["ls", "--json"])).unwrap(),
+            Command::Ls(LsArgs { json: true })
+        );
+        assert!(parse(&v(&["ls", "--json", "extra"])).is_err());
+        assert!(parse(&v(&["ls", "--nope"])).is_err());
+        assert!(parse(&v(&["list", "--json"])).is_ok());
         assert_eq!(parse(&v(&["ports", "bb-1"])).unwrap(), Command::Ports(Some("bb-1".into())));
         assert_eq!(parse(&v(&["diff"])).unwrap(), Command::Diff(None));
         let Command::Pull(p) = parse(&v(&["pull", "bb-1", "dist", "--force"])).unwrap() else {

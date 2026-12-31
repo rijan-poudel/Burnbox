@@ -162,6 +162,9 @@ fails closed with the exact SUID fix, absent names
 ## 6. State, signals, and the reaper
 
 - Manifests live at `~/.burnbox/state/runs/<run-id>.json` (PID-locked; written atomically).
+- `burnbox ls --json` emits one JSON document (`sandboxes`, `warm_pool`,
+  `state_bytes`, `backups_bytes`, `home`) built with the same hand-rolled
+  `Json` type as the manifests — no external crates, no banner text on stdout.
 - `run.rs` installs `SIGINT`/`SIGTERM`/`SIGHUP` handlers that set an atomic flag; the
   wait loop notices and runs cleanup, and a `CleanupGuard` `Drop` impl is the backstop.
 - Non-`--keep` runs stop + destroy the sandbox and remove the manifest + workdir.

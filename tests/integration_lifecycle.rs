@@ -2343,3 +2343,72 @@ fn piping_a_listing_into_head_exits_quietly_without_a_broken_pipe_panic() {
     );
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn ls_json_emits_one_parseable_object_with_sandboxes_and_the_warm_pool() {
+    let home = unique_tmp("ls-json-home");
+    write_manifest_raw(&home, "bb-json-1", 999_999, "kept");
+    let target = unique_tmp("ls-json-target");
+    fs::write(target.join("app.txt"), "hello").unwrap();
+
+    // A kept sandbox with a real entry (from a mock run with --keep).
+    let out = Command::new(burnbox_bin())
+        .args(["run", "--tier", "lite", "--exec", "echo hi", "--keep"])
+        .arg(&target)
+        .env("BURNBOX_HOME", &home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(burnbox_bin())
+        .args(["warm", "--count", "1"])
+        .env("BURNBOX_HOME", &home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "warm failed: {}", String::from_utf8_lossy(&out.stderr));
+
+    let out = Command::new(burnbox_bin())
+        .args(["ls", "--json"])
+        .env("BURNBOX_HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "ls --json failed: {}", String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    // The CLI has no serde: parse with the crate's own hand-rolled parser.
+    let v = burnbox_core::util::Json::parse(text.trim())
+        .unwrap_or_else(|e| panic!("ls --json is not valid JSON: {e}\n{text}"));
+    let sandboxes = v.get("sandboxes").and_then(|s| s.as_arr()).expect("sandboxes array");
+    assert!(
+        sandboxes.iter().any(|s| s.get("id").and_then(|i| i.as_str()) == Some("bb-json-1")),
+        "the raw manifest must be listed: {text}"
+    );
+    let kept = sandboxes
+        .iter()
+        .find(|s| s.get("keep").and_then(|k| k.as_bool()) == Some(true))
+        .unwrap_or_else(|| panic!("the --keep run must be listed with keep=true: {text}"));
+    assert_eq!(kept.get("tier").and_then(|t| t.as_str()), Some("lite"));
+    assert_eq!(kept.get("backend").and_then(|b| b.as_str()), Some("mock"));
+    assert!(
+        kept.get("disk_bytes").and_then(|d| d.as_i64()).unwrap_or(0) > 0,
+        "{text}"
+    );
+    let pool = v.get("warm_pool").and_then(|s| s.as_arr()).expect("warm_pool array");
+    assert_eq!(pool.len(), 1, "one pooled warm VM: {text}");
+    let w = &pool[0];
+    assert!(w.get("id").and_then(|i| i.as_str()).unwrap_or("").starts_with("warm-"));
+    assert_eq!(w.get("alive").and_then(|a| a.as_bool()), Some(true));
+    assert_eq!(w.get("net").and_then(|n| n.as_str()), Some("allowlist"));
+    assert!(w.get("vm_name").and_then(|v| v.as_str()).unwrap_or("").starts_with("burnbox-warm-"));
+    assert!(v.get("state_bytes").and_then(|b| b.as_i64()).is_some());
+    assert!(v.get("home").and_then(|h| h.as_str()).is_some());
+
+    // Exactly one JSON document on stdout (no banner text before/after).
+    assert_eq!(text.trim().lines().count(), 1, "one line of JSON: {text}");
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&target);
+}

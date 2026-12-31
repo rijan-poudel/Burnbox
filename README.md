@@ -438,7 +438,8 @@ burnbox setup [--tier linux|macos|all]  One-time host setup: brew install Tart +
 burnbox init [--tier linux|macos|all]   One-time base image setup with disk-size confirmation
 burnbox audit [target]                  Pre-flight PASS/WARN/FAIL security receipt
 burnbox doctor                          Check hardware, Apple Silicon gen, backends, disk, perms
-burnbox ls                              List active/kept sandboxes, the warm pool, base images, disk usage
+burnbox ls [--json]                     List active/kept sandboxes, the warm pool, base images, disk usage
+                                        (--json emits one machine-readable object)
 burnbox ports [run-id]                  Live forwarded localhost URLs
 burnbox diff [run-id]                   Unified diff of changes made inside the sandbox
 burnbox pull [run-id] [subpath]         Copy reviewed changes back (with lossless backup)
