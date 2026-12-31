@@ -543,6 +543,18 @@ pub fn cmd_warm(args: &crate::cli::WarmArgs) -> i32 {
     if args.stop {
         return warm_stop();
     }
+    // `--tier` is accepted for symmetry, but only Linux is poolable: silently
+    // building a linux VM for `--tier macos` would hand the caller the wrong
+    // tier.
+    if let Some(t) = args.tier {
+        if t != Tier::Linux {
+            ui::err_line(&format!(
+                "warm pool only supports --tier linux (got {}); macOS/Lite sandboxes are not pooled",
+                t.as_str()
+            ));
+            return 2;
+        }
+    }
     let mock = std::env::var("BURNBOX_USE_MOCK").ok().as_deref() == Some("1");
     if !mock {
         if !cfg!(target_os = "macos") {
@@ -915,6 +927,40 @@ mod tests {
             assert!(!report.errors.is_empty(), "must report the failed delete");
             assert!(marker.exists(), "marker kept for the next gc");
             std::env::set_var("PATH", old_path);
+        });
+    }
+
+    #[test]
+    fn warm_rejects_a_non_linux_tier_instead_of_building_linux() {
+        let _guard = env_lock();
+        with_home("warm-tier", |_| {
+            let prev_mock = std::env::var_os("BURNBOX_USE_MOCK");
+            std::env::set_var("BURNBOX_USE_MOCK", "1");
+            for tier in [Tier::Macos, Tier::Lite] {
+                let args = crate::cli::WarmArgs {
+                    count: 1,
+                    stop: false,
+                    net: NetMode::Allowlist,
+                    tier: Some(tier),
+                };
+                assert_eq!(cmd_warm(&args), 2, "{tier:?} must be refused");
+                assert!(
+                    list_warm().is_empty(),
+                    "no VM may be built for a refused tier"
+                );
+            }
+            let args = crate::cli::WarmArgs {
+                count: 1,
+                stop: false,
+                net: NetMode::Allowlist,
+                tier: Some(Tier::Linux),
+            };
+            assert_eq!(cmd_warm(&args), 0);
+            assert_eq!(list_warm().len(), 1);
+            match prev_mock {
+                Some(p) => std::env::set_var("BURNBOX_USE_MOCK", p),
+                None => std::env::remove_var("BURNBOX_USE_MOCK"),
+            }
         });
     }
 
