@@ -19,7 +19,7 @@ use burnbox_safety::audit::evaluate;
 use burnbox_safety::env::filter_env;
 use burnbox_safety::sanitizer::{sanitize_to_tar, SanitizeOptions};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -102,17 +102,34 @@ fn host_env_pairs() -> Vec<(String, String)> {
 fn resolve_target(target: Option<&str>) -> Result<PathBuf, String> {
     let raw = target.unwrap_or(".");
     let path = PathBuf::from(raw);
+    let cwd = std::env::current_dir().map_err(|e| format!("current dir: {e}"))?;
     let abs = if path.is_absolute() {
         path
     } else {
-        std::env::current_dir()
-            .map_err(|e| format!("current dir: {e}"))?
-            .join(path)
+        cwd.join(path)
     };
     if !abs.exists() {
-        return Err(format!("target '{raw}' does not exist"));
+        return Err(not_found_message(raw, &cwd));
     }
     std::fs::canonicalize(&abs).map_err(|e| format!("resolve target '{raw}': {e}"))
+}
+
+/// A missing target is almost always a wrong path (or a placeholder copied from
+/// a README). Say where we looked and give a copy-pasteable way forward.
+fn not_found_message(raw: &str, cwd: &Path) -> String {
+    let mut msg = format!(
+        "target '{raw}' does not exist (looked in {})",
+        cwd.display()
+    );
+    // Running from the Burnbox checkout? Point at the bundled sample app.
+    let sample = cwd.join("examples").join("hello-web");
+    if sample.is_dir() {
+        msg.push_str("\n  try the bundled sample: burnbox run examples/hello-web --open");
+        return msg;
+    }
+    // Anywhere else: say how to point at a real project.
+    msg.push_str("\n  pass the path to a repository or file, e.g. burnbox run /path/to/your-app --open");
+    msg
 }
 
 struct Plan {
@@ -1057,5 +1074,23 @@ mod tests {
         assert_eq!(signal_name(1), "SIGHUP");
         reset_signal_state();
         assert!(!interrupted());
+    }
+
+    #[test]
+    fn missing_target_error_says_where_it_looked_and_points_at_the_sample() {
+        // A directory that contains the bundled sample: point at it.
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let msg = not_found_message("./webapp", &repo);
+        assert!(msg.contains("does not exist"), "{msg}");
+        assert!(msg.contains("looked in"), "{msg}");
+        assert!(
+            msg.contains("burnbox run examples/hello-web --open"),
+            "must point at the bundled sample from the repo root: {msg}"
+        );
+        // Anywhere else: no stale sample hint, just the generic path advice.
+        let elsewhere = std::env::temp_dir().join("bb-no-sample-here");
+        let msg = not_found_message("./nope", &elsewhere);
+        assert!(msg.contains("pass the path to a repository or file"), "{msg}");
+        assert!(!msg.contains("examples/hello-web"), "{msg}");
     }
 }

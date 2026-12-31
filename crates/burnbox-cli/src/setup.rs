@@ -320,7 +320,7 @@ pub fn cmd_setup(args: &SetupArgs) -> i32 {
         return 1;
     }
     ui::ok_line("setup complete — `burnbox doctor` should show all green");
-    println!("  Try: {}", ui::cyan("burnbox run ./webapp --open"));
+    println!("  Try: {}", ui::cyan("burnbox run examples/hello-web --open"));
     0
 }
 
