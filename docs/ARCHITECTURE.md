@@ -70,10 +70,12 @@ sanitized tar + SanitizeReport
 AuditReport ──► printed receipt; FAIL ⇒ refuse to boot (fail closed)
    │
    ▼  burnbox-backend::HypervisorBackend
-create_instance → start → sync_in(tar) → [exec | watch ports] → stop → destroy
+create_instance → start → sync_in(tar) → [exec | launch + watch ports] → stop → destroy
                                          │
                                          ▼  burnbox-net
-                 egress proxy (127.0.0.1:0, per-run token) + localhost port auto-proxy
+   egress proxy (Tier 1: 127.0.0.1:0; VM: bound on the guest's gateway IP; per-run
+   token in HTTP_PROXY) + localhost port auto-proxy (Tier 1: host /proc;
+   VM: guest /proc/net/tcp{,6} over the exec channel)
                                          │
                                          ▼  burnbox-cli::state
                  PID-locked manifest + signal traps + Drop guard + `burnbox gc` reaper
@@ -90,6 +92,9 @@ pub trait HypervisorBackend: Send + Sync {
     fn start(&self, handle: &InstanceHandle, spec: &SandboxSpec) -> Result<GuestTransport, String>;
     fn sync_in(&self, handle: &InstanceHandle, tar_bytes: &[u8]) -> Result<(), String>;
     fn exec(&self, handle: &InstanceHandle, cmd: &str, env: &[(String, String)], cwd: &str) -> Result<ExecResult, String>;
+    fn spawn(&self, handle: &InstanceHandle, cmd: &str, env: &[(String, String)], cwd: &str) -> Result<(), String>;
+    fn listening_ports(&self, handle: &InstanceHandle) -> Result<Vec<u16>, String>;
+    fn gateway_addr(&self, handle: &InstanceHandle) -> Option<IpAddr>;
     fn bridge_port(&self, handle: &InstanceHandle, guest_port: u16, host_stream: TcpStream) -> Result<(), String>;
     fn pause_snapshot(&self, handle: &InstanceHandle, path: &Path) -> Result<SnapshotMeta, String>;
     fn restore_snapshot(&self, snap: &SnapshotMeta, new_id: &str) -> Result<InstanceHandle, String>;
@@ -99,9 +104,24 @@ pub trait HypervisorBackend: Send + Sync {
 ```
 
 `BackendCaps` advertises `gpu`, `balloon`, `snapshots`, `nested_virt`, `gui`,
-`clipboard`, `auto_localhost`, `kernel_isolation`. The router and audit read
-`caps()` to degrade gracefully with **one clear sentence** instead of a cryptic
-crash. No backend duplicates lifecycle logic; they only implement these methods.
+`clipboard`, `auto_localhost`, `kernel_isolation`, and `egress_filter`. The
+router and audit read `caps()` to degrade gracefully with **one clear sentence**
+instead of a cryptic crash. No backend duplicates lifecycle logic; they only
+implement these methods.
+
+`spawn` runs a long-running guest command whose output streams to the terminal
+(the interactive `burnbox run` path: `--cmd` or an auto-detected `package.json`
+script). `listening_ports` is the per-backend port probe behind zero-config
+localhost forwarding (host `/proc` for Tier 1, the guest's own `/proc` for a
+VM). `gateway_addr` says where a VM can dial a host listener — the capability
+egress proxy binds there.
+
+`egress_filter` is the honesty switch for the audit: it is true only when the
+backend enforces the egress policy at a boundary the sandbox cannot bypass
+(Seatbelt/bwrap deny outbound except the proxy; Tart with Softnet, whose packet
+filter drops every non-global IPv4 destination). A VM backend without Softnet
+reports `[FAIL] Egress` and refuses to boot, naming
+`brew install openai/tools/softnet`.
 
 ### Backend matrix
 
@@ -109,7 +129,7 @@ crash. No backend duplicates lifecycle logic; they only implement these methods.
 | :--- | :--- | :---: | :---: | :---: | :--- |
 | `mock` | any | n/a | n/a | in-memory | deterministic; `--dry-run` and lifecycle tests |
 | `seatbelt` | `lite` | no | n/a (Tier 1 is offline) | workspace tar | macOS `sandbox-exec` deny-first `.sb`; Linux `bwrap --unshare-net` |
-| `tart` | `linux` / `macos` | **yes** | yes | APFS CoW clone | drives the Tart CLI; protected base images |
+| `tart` | `linux` / `macos` | **yes** | yes (guest `/proc` probe) | APFS CoW clone | drives the Tart CLI; Softnet packet filter for egress; protected base images |
 | `libkrun` | `linux` | yes | yes | yes | **Phase 2** — embedded VMM, `virtio-balloon`, `virtio-gpu`/Venus |
 | `bwrap` (native) | `lite` | no | n/a | no | Tier 1 Linux is handled inside `seatbelt.rs` today |
 

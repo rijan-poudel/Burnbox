@@ -443,6 +443,95 @@ fn egress_proxy_denies_bad_token_end_to_end() {
     handle2.stop();
 }
 
+/// Tools given `HTTP_PROXY=http://<token>@host:port` (the env burnbox injects)
+/// send `Proxy-Authorization: Basic base64(<token>:)`. The proxy must accept
+/// that token and still reject a wrong one.
+#[test]
+fn egress_proxy_accepts_the_env_injected_basic_auth_token() {
+    // base64("run-token-abc123:") = "cnVuLXRva2VuLWFiYzEyMzo="
+    let good = "Proxy-Authorization: Basic cnVuLXRva2VuLWFiYzEyMzo=\r\n";
+    let policy = burnbox_net::egress::EgressPolicy::new(
+        NetMode::Allowlist,
+        vec!["registry.npmjs.org".into()],
+        vec![],
+        "run-token-abc123".into(),
+        None,
+    );
+    assert!(policy.authorize("registry.npmjs.org", "GET", "run-token-abc123").is_ok());
+    // The token the proxy extracts from the Basic header must authorize GET.
+    let extracted = burnbox_net::egress::extract_token(good);
+    assert_eq!(extracted, "run-token-abc123");
+    assert!(policy.authorize("registry.npmjs.org", "GET", &extracted).is_ok());
+    // ...but a POST with it is still denied (read-only capability).
+    assert!(policy.authorize("registry.npmjs.org", "POST", &extracted).is_err());
+
+    // Wrong password/user in the Basic header -> denied end to end.
+    let handle = ProxyHandle::spawn("127.0.0.1:0".parse().unwrap(), policy).unwrap();
+    let mut client = TcpStream::connect(handle.addr).unwrap();
+    // base64("wrong-token:") = "d3JvbmctdG9rZW46"
+    client
+        .write_all(
+            b"GET http://registry.npmjs.org/pkg HTTP/1.1\r\nHost: registry.npmjs.org\r\nProxy-Authorization: Basic d3JvbmctdG9rZW46\r\n\r\n",
+        )
+        .unwrap();
+    let mut resp = String::new();
+    client.read_to_string(&mut resp).unwrap();
+    assert!(resp.contains("403 Forbidden"), "wrong Basic token must be denied: {resp}");
+    handle.stop();
+}
+
+/// `--cmd` (or an auto-detected `package.json` script) is launched inside the
+/// sandbox on the interactive path; the mock backend records the spawn.
+#[test]
+fn cli_interactive_launches_cmd_flag_and_auto_detected_script() {
+    for (extra, expected) in [
+        (vec!["--cmd", "npm run dev"], "npm run dev"),
+        (vec![], "npm run dev"), // fixture package.json has scripts.dev = "vite"
+    ] {
+        let home = unique_tmp("interactive-cmd-home");
+        let mut child = spawn_run(&home, "lite", &extra);
+        let _manifest_path = wait_for_manifest(&home, Duration::from_secs(20));
+        // The interactive path stays up until a signal; give the launch step a
+        // moment to run, then burn the sandbox.
+        thread::sleep(Duration::from_millis(600));
+        send_signal(child.id(), "-INT");
+        let wait_start = Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if wait_start.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                panic!("burnbox run did not exit after SIGINT");
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(status.code(), Some(130));
+        let mut stdout = String::new();
+        if let Some(mut s) = child.stdout.take() {
+            use std::io::Read;
+            let _ = s.read_to_string(&mut stdout);
+        }
+        let mut stderr = String::new();
+        if let Some(mut s) = child.stderr.take() {
+            use std::io::Read;
+            let _ = s.read_to_string(&mut stderr);
+        }
+        let mut out = String::new();
+        out.push_str(&stdout);
+        out.push_str(&stderr);
+        assert!(
+            out.contains(expected),
+            "interactive run must launch `{expected}`: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            out.contains("launch") || out.contains("running:"),
+            "must announce the launch: {out}"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. Port map busy-port fallback + loopback bridge
 // ---------------------------------------------------------------------------
@@ -1097,5 +1186,68 @@ exit 0
         "exec must cd to the workspace root, got: {}",
         String::from_utf8_lossy(&out.stdout)
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// `listening_ports` on the Tart backend reads the guest's own
+/// `/proc/net/tcp{,6}` through `tart exec`, so zero-config localhost
+/// forwarding works for VMs without any guest-side agent.
+#[cfg(unix)]
+#[test]
+fn tart_listening_ports_parses_the_guest_proc_table_through_the_shim() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = unique_tmp("tart-ports-shim");
+    let shim = dir.join("tart");
+    // The shim answers any `tart exec ... cat /proc/net/tcp` with a realistic
+    // /proc table holding a Vite listener (0x1435 = 5173) and a VNC listener.
+    fs::write(
+        &shim,
+        r#"#!/bin/sh
+if [ "$1" = "exec" ]; then
+  shift
+  if [ "$1" = "-i" ]; then shift; fi
+  vm="$1"; shift
+  case "$*" in
+    *"/proc/net/tcp"*)
+      printf '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+'
+      printf '   0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 0000000000000000 100 0 0 10 0
+'
+      printf '   0: 00000000:1436 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 2 1 0000000000000000 100 0 0 10 0
+'
+      printf '   0: 0100007F:1435 0100007F:C001 01 00000000:00000000 00:00000000 00000000  1000        0 3 1 0000000000000000 100 0 0 10 0
+'
+      exit 0;;
+  esac
+  exit 0
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    static PORTS_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = PORTS_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    std::env::set_var("PATH", format!("{}:{}", dir.display(), old_path));
+
+    let backend = burnbox_backend::tart::TartBackend::new();
+    let mut meta = BTreeMap::new();
+    meta.insert("workspace".to_string(), "/workspace".to_string());
+    let handle = burnbox_backend::traits::InstanceHandle {
+        id: "bb-ports".into(),
+        backend: "tart".into(),
+        workdir: dir.join("work"),
+        vm_name: Some("burnbox-bb-ports".into()),
+        pid: None,
+        guest_ip: None,
+        meta,
+    };
+    let ports = backend.listening_ports(&handle);
+
+    std::env::set_var("PATH", &old_path);
+    let ports = ports.expect("listening_ports must not fail on a healthy shim");
+    // 0x1435 = 5173, 0x1436 = 5174; the ESTABLISHED row (state 01) is not a listener.
+    assert_eq!(ports, vec![5173, 5174]);
     let _ = fs::remove_dir_all(&dir);
 }

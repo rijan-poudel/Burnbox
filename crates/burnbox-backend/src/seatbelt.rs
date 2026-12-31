@@ -14,6 +14,7 @@ use std::net::{Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::thread;
 
 #[derive(Debug, Default)]
 pub struct SeatbeltBackend {
@@ -150,6 +151,83 @@ fn sandbox_cwd(workspace: &Path, cwd: &str) -> PathBuf {
     workspace.join(cwd.trim_start_matches('/'))
 }
 
+/// Builds the sandboxed `Command` for a Tier 1 handler: macOS uses
+/// `sandbox-exec -f profile`; Linux uses `bwrap --unshare-all` with the
+/// workspace bound and a tmpfs home so host `$HOME` is never visible.
+/// Shared by `exec` and `spawn` so the isolation flags can never diverge.
+#[cfg(unix)]
+fn build_sandbox_command(
+    handle: &InstanceHandle,
+    cmd: &str,
+    env: &[(String, String)],
+    cwd: &str,
+) -> Result<(Command, PathBuf, PathBuf), String> {
+    let workspace = PathBuf::from(
+        handle
+            .meta
+            .get("workspace")
+            .ok_or("missing workspace path")?,
+    );
+    let profile = handle
+        .meta
+        .get("profile")
+        .ok_or("missing seatbelt profile path")?;
+    let tmp = handle.workdir.join("tmp");
+    let script = format!(
+        "cd {} && exec /bin/sh -c {}",
+        shell_quote(&sandbox_cwd(&workspace, cwd).display().to_string()),
+        shell_quote(cmd)
+    );
+    let mut command = if cfg!(target_os = "macos") {
+        let mut c = Command::new("sandbox-exec");
+        c.args(["-f", profile, "/bin/sh", "-c", &script]);
+        c
+    } else {
+        let mut c = Command::new("bwrap");
+        let home = home_dir().unwrap_or_else(|_| PathBuf::from("/tmp"));
+        c.args([
+            "--unshare-all",
+            "--die-with-parent",
+            "--new-session",
+            "--clearenv",
+            "--ro-bind",
+            "/",
+            "/",
+        ]);
+        if home != Path::new("/") && home.exists() {
+            c.args(["--tmpfs", home.to_str().unwrap_or("/tmp/home")]);
+        }
+        c.args([
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--bind",
+            workspace.to_str().unwrap_or("/workspace"),
+            workspace.to_str().unwrap_or("/workspace"),
+            "--bind",
+            tmp.to_str().unwrap_or("/tmp"),
+            tmp.to_str().unwrap_or("/tmp"),
+            "--chdir",
+            workspace.to_str().unwrap_or("/workspace"),
+            "--",
+            "/bin/sh",
+            "-c",
+            &script,
+        ]);
+        c
+    };
+    command.env_clear();
+    command.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    command.env("HOME", &workspace);
+    command.env("TMPDIR", &tmp);
+    command.env("PWD", &workspace);
+    for (k, v) in env {
+        command.env(k, v);
+    }
+    Ok((command, workspace, tmp))
+}
+
 impl HypervisorBackend for SeatbeltBackend {
     fn id(&self) -> &'static str {
         "seatbelt"
@@ -165,6 +243,10 @@ impl HypervisorBackend for SeatbeltBackend {
             clipboard: false,
             auto_localhost: cfg!(target_os = "macos"),
             kernel_isolation: false,
+            // Seatbelt denies all outbound except the capability proxy port;
+            // bwrap adds --unshare-all (no NIC at all). Either way the sandbox
+            // cannot bypass the egress boundary.
+            egress_filter: true,
         }
     }
 
@@ -255,6 +337,36 @@ impl HypervisorBackend for SeatbeltBackend {
         Ok(())
     }
 
+    /// Launches a long-running command inside the Tier 1 sandbox, streaming its
+    /// output straight to the terminal (used by the interactive `run` path).
+    #[cfg(unix)]
+    fn spawn(
+        &self,
+        handle: &InstanceHandle,
+        cmd: &str,
+        env: &[(String, String)],
+        cwd: &str,
+    ) -> Result<(), String> {
+        use std::os::unix::process::CommandExt;
+        let (mut command, _workspace, _tmp) = build_sandbox_command(handle, cmd, env, cwd)?;
+        // Inherit stdio so the guest command's logs stream to the terminal.
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .process_group(0);
+        let mut child = command
+            .spawn()
+            .map_err(|e| format!("launch Tier 1 sandbox ({}): {e}", self.id()))?;
+        let pid = child.id();
+        self.pids.lock().unwrap().insert(handle.id.clone(), pid);
+        // Reap in the background; `stop` still kills the process group by pid.
+        thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+
     #[cfg(unix)]
     fn exec(
         &self,
@@ -264,69 +376,7 @@ impl HypervisorBackend for SeatbeltBackend {
         cwd: &str,
     ) -> Result<ExecResult, String> {
         use std::os::unix::process::CommandExt;
-        let workspace = PathBuf::from(
-            handle
-                .meta
-                .get("workspace")
-                .ok_or("missing workspace path")?,
-        );
-        let profile = handle
-            .meta
-            .get("profile")
-            .ok_or("missing seatbelt profile path")?;
-        let tmp = handle.workdir.join("tmp");
-        let script = format!(
-            "cd {} && exec /bin/sh -c {}",
-            shell_quote(&sandbox_cwd(&workspace, cwd).display().to_string()),
-            shell_quote(cmd)
-        );
-        let mut command = if cfg!(target_os = "macos") {
-            let mut c = Command::new("sandbox-exec");
-            c.args(["-f", profile, "/bin/sh", "-c", &script]);
-            c
-        } else {
-            let mut c = Command::new("bwrap");
-            let home = home_dir().unwrap_or_else(|_| PathBuf::from("/tmp"));
-            c.args([
-                "--unshare-all",
-                "--die-with-parent",
-                "--new-session",
-                "--clearenv",
-                "--ro-bind",
-                "/",
-                "/",
-            ]);
-            if home != Path::new("/") && home.exists() {
-                c.args(["--tmpfs", home.to_str().unwrap_or("/tmp/home")]);
-            }
-            c.args([
-                "--dev",
-                "/dev",
-                "--proc",
-                "/proc",
-                "--bind",
-                workspace.to_str().unwrap_or("/workspace"),
-                workspace.to_str().unwrap_or("/workspace"),
-                "--bind",
-                tmp.to_str().unwrap_or("/tmp"),
-                tmp.to_str().unwrap_or("/tmp"),
-                "--chdir",
-                workspace.to_str().unwrap_or("/workspace"),
-                "--",
-                "/bin/sh",
-                "-c",
-                &script,
-            ]);
-            c
-        };
-        command.env_clear();
-        command.env("PATH", "/usr/local/bin:/usr/bin:/bin");
-        command.env("HOME", &workspace);
-        command.env("TMPDIR", &tmp);
-        command.env("PWD", &workspace);
-        for (k, v) in env {
-            command.env(k, v);
-        }
+        let (mut command, _workspace, _tmp) = build_sandbox_command(handle, cmd, env, cwd)?;
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())

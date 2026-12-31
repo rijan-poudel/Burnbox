@@ -138,6 +138,7 @@ pub fn run() -> i32 {
     println!("\n{}", ui::bold("Tools"));
     for (name, why) in [
         ("tart", "Tier 2/3 microVM driver (macOS)"),
+        ("softnet", "Tart packet filter: blocks LAN/metadata egress (macOS 26+)"),
         ("bwrap", "Tier 1 offline sandbox driver (Linux)"),
         ("sandbox-exec", "Tier 1 deny-first sandbox driver (macOS)"),
     ] {

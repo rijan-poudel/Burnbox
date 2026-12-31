@@ -58,6 +58,45 @@ pub trait HypervisorBackend: Send + Sync {
         env: &[(String, String)],
         cwd: &str,
     ) -> Result<ExecResult, String>;
+    /// Launches a long-running command inside the sandbox whose output streams
+    /// to the caller's terminal (used by the interactive `run` path). Returns
+    /// as soon as the process is started; `stop`/`destroy` tears it down.
+    ///
+    /// Backends without an interactive entry point return an error and the
+    /// caller keeps the sandbox alive without a guest process.
+    fn spawn(
+        &self,
+        _handle: &InstanceHandle,
+        _cmd: &str,
+        _env: &[(String, String)],
+        _cwd: &str,
+    ) -> Result<(), String> {
+        Err(format!(
+            "backend '{}' cannot spawn a long-running guest command",
+            self.id()
+        ))
+    }
+
+    /// Returns the TCP ports listening inside the guest/sandbox, for
+    /// zero-config localhost auto-forwarding.
+    ///
+    /// The default implementation reads the host `/proc/net/tcp{,6}` (Tier 1:
+    /// the sandboxed process shares the host network namespace). VM backends
+    /// read the guest's own table.
+    fn listening_ports(&self, _handle: &InstanceHandle) -> Result<Vec<u16>, String> {
+        Ok(burnbox_net::portwatch::read_listening_ports(
+            None,
+            burnbox_net::DEFAULT_IGNORE_PORTS,
+        ))
+    }
+
+    /// Host-side address a guest can dial to reach a listener on this host
+    /// (used to bind the capability egress proxy where a VM can reach it).
+    /// `None` for Tier 1 where the sandbox shares host loopback.
+    fn gateway_addr(&self, _handle: &InstanceHandle) -> Option<IpAddr> {
+        None
+    }
+
     fn bridge_port(
         &self,
         _handle: &InstanceHandle,

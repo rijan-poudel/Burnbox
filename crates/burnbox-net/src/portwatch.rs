@@ -61,13 +61,28 @@ pub struct PortWatcher {
 }
 
 impl PortWatcher {
+    /// Polls a local `/proc` mount for listening TCP ports (Tier 1).
     pub fn spawn<F>(
         poll_interval_ms: u64,
         proc_dir: Option<std::path::PathBuf>,
         ignore: Vec<u16>,
-        mut on_change: F,
+        on_change: F,
     ) -> Self
     where
+        F: FnMut(Vec<u16>) + Send + 'static,
+    {
+        Self::spawn_with(
+            poll_interval_ms,
+            move || read_listening_ports(proc_dir.as_deref(), &ignore),
+            on_change,
+        )
+    }
+
+    /// Polls an arbitrary port probe (e.g. the guest's `/proc/net/tcp{,6}` read
+    /// over `tart exec`) and reports port-list changes to `on_change`.
+    pub fn spawn_with<P, F>(poll_interval_ms: u64, mut probe: P, mut on_change: F) -> Self
+    where
+        P: FnMut() -> Vec<u16> + Send + 'static,
         F: FnMut(Vec<u16>) + Send + 'static,
     {
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -75,7 +90,9 @@ impl PortWatcher {
         let thread = thread::spawn(move || {
             let mut previous: Vec<u16> = Vec::new();
             while !stop.load(Ordering::Relaxed) {
-                let current = read_listening_ports(proc_dir.as_deref(), &ignore);
+                let mut current = probe();
+                current.sort_unstable();
+                current.dedup();
                 if current != previous {
                     on_change(current.clone());
                     previous = current;

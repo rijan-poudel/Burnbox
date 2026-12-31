@@ -49,12 +49,12 @@ Burnbox Pre-flight Audit Receipt
 [PASS] $HOME                    NOT MOUNTED (one-way tar sync only)
 [PASS] Secret stripping         13 paths stripped, 0 files scrubbed, 9 files synced
 [PASS] Env allowlist            1 safe vars, 2 sensitive vars blocked
-[PASS] Egress                   READ-ONLY ALLOWLIST (15 domains) + LAN/METADATA BLOCKED
+[PASS] Egress                   READ-ONLY ALLOWLIST (15 domains) + LAN/METADATA BLOCKED (Softnet; gateway host IP reachable for the proxy)
 [PASS] Host bind                127.0.0.1 only (no Local Network prompt)
 [PASS] Envelope                 4 vCPU / 4G RAM / 20G sparse disk (host-enforced)
 [PASS] Auto-burn                ARMED (PID-locked + signal traps + reaper)
 [PASS] Clipboard                OFF
-[FAIL] Backend                  tart [separate-kernel, gpu, snapshots, auto-localhost] — MISSING: tart (macOS Virtualization.framework)
+[FAIL] Backend                  tart [separate-kernel, gpu, snapshots, nested-virt, gui, auto-localhost, netfilter] — MISSING: tart (macOS Virtualization.framework)
 [FAIL] VERDICT                  refusing to boot (fail closed)
 
 Skipped secrets
@@ -179,6 +179,9 @@ burnbox run [target]                    Auto-route tier, audit, boot, auto-local
   --keep                                Preserve delta overlay after exit
   --dry-run                             Print receipt, skipped secrets, and execution plan
   --exec "<cmd>"                        Run a command and exit (ideal for CI & agents)
+  --cmd "<cmd>"                         Launch a long-running command inside the sandbox
+                                        (e.g. --cmd "npm run dev"); stays up until Ctrl-C.
+                                        Auto-detected from package.json when omitted.
   --env KEY=VAL                         Pass an explicit safe env var
 
 burnbox init [--tier linux|macos|all]   One-time base image setup with disk-size confirmation
@@ -212,7 +215,8 @@ burnbox gc                              Reap orphaned/crashed sandboxes
 - **One-way sync only.** Files cross into the sandbox as a scrubbed POSIX tar stream. No host directory is ever mounted. No host `$HOME`.
 - **Sanitizer** drops secrets (`.env*` except examples, `*.pem`, `*.key`, `id_rsa*`, `.ssh`, `.aws`, `.gnupg`, `.kube`, `.npmrc`, `.pypirc`, `.netrc`, `credentials.json`, `*serviceAccount*.json`, `local.properties`, `.git/hooks`, …), scrubs credential lines from `.git/config`, drops escaping symlinks, and skips noisy dep dirs by default. Every skipped path is reported.
 - **Env allowlist.** Only `TERM`, `LANG`, `TZ`, `NO_COLOR` + explicit `--env KEY=VAL` reach the guest. Anything matching `*TOKEN*`, `*SECRET*`, `*KEY*`, `*PASS*`, `AWS_*`, `DATABASE_URL`, … is refused even if you pass it explicitly.
-- **Capability-scoped egress.** HTTP/CONNECT proxy requires a per-run CSPRNG token (32 bytes from `/dev/urandom`, fail-closed — never a weak fallback). Read-only allowlisted domains allow `GET`/`HEAD` only; mutations need `--allow-upload <domain>`. Private/LAN/loopback/metadata/CGNAT CIDRs are always blocked — including IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`) which is unwrapped before matching. DNS is resolved once inside the proxy with every returned IP validated before dialing (DNS-rebinding defense).
+- **Capability-scoped egress.** HTTP/CONNECT proxy requires a per-run CSPRNG token (32 bytes from `/dev/urandom`, fail-closed — never a weak fallback). Read-only allowlisted domains allow `GET`/`HEAD` only; mutations need `--allow-upload <domain>`. Private/LAN/loopback/metadata/CGNAT CIDRs are always blocked — including IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`) which is unwrapped before matching. DNS is resolved once inside the proxy with every returned IP validated before dialing (DNS-rebinding defense). Sandboxed tools find the proxy through injected `HTTP_PROXY`/`HTTPS_PROXY` (`http://<per-run-token>@host:port`, which curl/npm/pip/git turn into `Proxy-Authorization: Basic`).
+- **Tier 2/3 egress needs Softnet.** A Tart VM's NIC is filtered by **Softnet** (`tart run --net-softnet`), which drops every non-global IPv4 destination — LAN, link-local/metadata (`169.254.169.254`), CGNAT — and, for `--net none`, blocks `0.0.0.0/0` outright. The capability proxy listens on the VM's gateway IP (the one host address Softnet keeps reachable) with a per-run token. Without Softnet (`brew install openai/tools/softnet`, macOS 26+) the audit reports `[FAIL] Egress` and refuses to boot — it never claims containment it cannot enforce.
 - **Fail closed.** If any isolation invariant fails (missing backend, bad envelope, unsafe host bind), Burnbox refuses to boot with a clear receipt rather than degrading silently.
 - **Never `sudo`, never silent installs.** When something is missing (e.g. `tart`, `bwrap`), Burnbox prints the exact command for *you* to run.
 - **Host-side resource ceilings.** vCPU, RAM, sparse-disk, and proxy connection caps are enforced on the host — never trusted to guest cgroups alone.

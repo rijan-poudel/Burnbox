@@ -169,6 +169,55 @@ pub fn detect(target: &Path, fast: bool) -> RouteDecision {
     }
 }
 
+/// Picks the package manager for a Node project from its lockfile.
+fn node_package_manager(dir: &Path) -> &'static str {
+    if dir.join("pnpm-lock.yaml").is_file() {
+        "pnpm"
+    } else if dir.join("yarn.lock").is_file() {
+        "yarn"
+    } else if dir.join("bun.lockb").is_file() || dir.join("bun.lock").is_file() {
+        "bun"
+    } else {
+        "npm"
+    }
+}
+
+/// Best-effort detection of the command that starts the project inside the
+/// sandbox (used by the interactive `burnbox run` path when `--cmd` is absent).
+///
+/// Only returns commands that exist in a stock guest: Node scripts declared in
+/// `package.json` (`dev`, then `start`, then `serve`) and, for a plain static
+/// site, `python3 -m http.server`. Anything else returns `None` and the caller
+/// prints a hint instead of guessing.
+pub fn detect_run_command(target: &Path) -> Option<String> {
+    let dir = if target.is_file() {
+        target.parent()?
+    } else {
+        target
+    };
+    let pkg = dir.join("package.json");
+    if let Ok(text) = fs::read_to_string(&pkg) {
+        if let Ok(json) = crate::util::Json::parse(&text) {
+            if let Some(scripts) = json.get("scripts") {
+                let pm = node_package_manager(dir);
+                for key in ["dev", "start", "serve"] {
+                    if scripts.get(key).and_then(|v| v.as_str()).is_some() {
+                        return Some(match (pm, key) {
+                            ("npm", "start") => "npm start".to_string(),
+                            (pm, key) => format!("{pm} run {key}"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    let index = dir.join("index.html");
+    if index.is_file() {
+        return Some("python3 -m http.server 8000".to_string());
+    }
+    None
+}
+
 /// Applies explicit overrides while keeping the auto-detected signals for reporting.
 pub fn resolve(
     target: &Path,
@@ -239,5 +288,48 @@ mod tests {
         assert_eq!(overridden.tier, Tier::Macos);
         assert_eq!(overridden.profile, Profile::Interview);
         let _ = fs::remove_file(script);
+    }
+
+    #[test]
+    fn detect_run_command_prefers_dev_script_and_follows_lockfile() {
+        for (lock, expected) in [
+            (None, "npm run dev"),
+            (Some("pnpm-lock.yaml"), "pnpm run dev"),
+            (Some("yarn.lock"), "yarn run dev"),
+        ] {
+            let d = temp_dir(&format!("run-{}", expected.replace(' ', "")));
+            fs::write(
+                d.join("package.json"),
+                r#"{"name":"x","scripts":{"dev":"vite","start":"node x.js"}}"#,
+            )
+            .unwrap();
+            if let Some(l) = lock {
+                fs::write(d.join(l), "").unwrap();
+            }
+            assert_eq!(detect_run_command(&d), Some(expected.to_string()));
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+
+    #[test]
+    fn detect_run_command_falls_back_to_start_then_static_site() {
+        let d = temp_dir("run-start");
+        fs::write(d.join("package.json"), r#"{"scripts":{"start":"node server.js"}}"#).unwrap();
+        assert_eq!(detect_run_command(&d), Some("npm start".to_string()));
+        let _ = fs::remove_dir_all(&d);
+
+        let d = temp_dir("run-static");
+        fs::write(d.join("index.html"), "<h1>hi</h1>").unwrap();
+        assert_eq!(
+            detect_run_command(&d),
+            Some("python3 -m http.server 8000".to_string())
+        );
+        let _ = fs::remove_dir_all(&d);
+
+        // Nothing recognisable -> None (caller prints a hint, never guesses).
+        let d = temp_dir("run-none");
+        fs::write(d.join("README.md"), "hi").unwrap();
+        assert_eq!(detect_run_command(&d), None);
+        let _ = fs::remove_dir_all(&d);
     }
 }

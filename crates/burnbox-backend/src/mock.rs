@@ -52,6 +52,7 @@ impl HypervisorBackend for MockBackend {
             clipboard: false,
             auto_localhost: true,
             kernel_isolation: true,
+            egress_filter: true,
         }
     }
 
@@ -123,6 +124,25 @@ impl HypervisorBackend for MockBackend {
             stdout: format!("[mock] exec in {cwd}: {cmd}\n").into_bytes(),
             stderr: Vec::new(),
         })
+    }
+
+    fn spawn(
+        &self,
+        handle: &InstanceHandle,
+        cmd: &str,
+        _env: &[(String, String)],
+        cwd: &str,
+    ) -> Result<(), String> {
+        let mut map = self.instances.lock().unwrap();
+        let inst = map
+            .get_mut(&handle.id)
+            .ok_or_else(|| format!("unknown mock instance '{}'", handle.id))?;
+        inst.exec_history.push(format!("[spawn {cwd}] {cmd}"));
+        Ok(())
+    }
+
+    fn listening_ports(&self, _handle: &InstanceHandle) -> Result<Vec<u16>, String> {
+        Ok(Vec::new())
     }
 
     fn bridge_port(
@@ -248,5 +268,20 @@ mod tests {
         backend.destroy(&h).unwrap();
         assert!(backend.state("bb-mock-1").unwrap().destroyed);
         let _ = std::fs::remove_file(snap_path);
+    }
+
+    #[test]
+    fn mock_spawn_records_the_launched_command() {
+        let backend = MockBackend::new();
+        let cfg = Config::builtin();
+        let s = spec("bb-mock-spawn");
+        let h = backend.create_instance(&s, &cfg).unwrap();
+        backend.spawn(&h, "npm run dev", &[], "/workspace").unwrap();
+        assert_eq!(
+            backend.exec_history("bb-mock-spawn"),
+            vec!["[spawn /workspace] npm run dev".to_string()]
+        );
+        // The mock has no guest network namespace.
+        assert_eq!(backend.listening_ports(&h).unwrap(), Vec::<u16>::new());
     }
 }
