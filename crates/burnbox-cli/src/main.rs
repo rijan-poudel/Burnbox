@@ -3,6 +3,7 @@
 
 mod cli;
 mod doctor;
+mod mcp;
 mod setup;
 mod run;
 mod state;
@@ -47,6 +48,11 @@ fn main() -> ExitCode {
         cli::Command::Undo(id) => cmd_undo(id.as_deref()),
         cli::Command::Burn(args) => cmd_burn(&args),
         cli::Command::Gc => cmd_gc(),
+        cli::Command::Mcp(args) => mcp::cmd_mcp(&args),
+        cli::Command::McpHelp => {
+            print!("{}", cli::MCP_HELP_TEXT);
+            0
+        }
     };
     ExitCode::from(code as u8)
 }
@@ -321,40 +327,83 @@ fn cmd_pull(args: &cli::PullArgs) -> i32 {
     } else {
         mirror.clone()
     };
-    match pull_changes(
-        &m.target,
-        &guest_root,
-        &baseline,
-        args.subpath.as_deref(),
-        args.force,
-        &backups,
-        &m.id,
-    ) {
-        Ok(report) => {
-            if report.applied.is_empty() {
-                println!("(nothing to pull)");
-            } else {
-                ui::ok_line(&format!("pulled {} files into {}", report.applied.len(), m.target.display()));
-                for f in &report.applied {
-                    println!("  + {f}");
-                }
-                if !report.backed_up.is_empty() {
+    if args.dry_run {
+        // Preview only: show what would change, touch nothing on the host.
+        match compute_diff(&m.target, &guest_root) {
+            Ok(changes) => {
+                let selected: Vec<_> = changes
+                    .iter()
+                    .filter(|c| match &args.subpath {
+                        None => true,
+                        Some(sub) => {
+                            let sub = sub.trim_end_matches('/');
+                            c.path == sub || c.path.starts_with(&format!("{sub}/"))
+                        }
+                    })
+                    .collect();
+                if selected.is_empty() {
+                    println!("(nothing to pull)");
+                } else {
                     println!(
-                        "  {} overwritten host files backed up ({}); undo with `burnbox undo {}`",
-                        ui::dim("backup:"),
-                        report.backed_up.len(),
-                        m.id
+                        "Preview — nothing written to {}. Re-run without --dry-run to apply:",
+                        m.target.display()
                     );
+                    for c in &selected {
+                        let rel = match &c.kind {
+                            burnbox_safety::pull::ChangeKind::Added(_) => "added",
+                            burnbox_safety::pull::ChangeKind::Modified { .. } => "modified",
+                            burnbox_safety::pull::ChangeKind::Deleted(_) => "deleted",
+                        };
+                        println!("  {rel:9} {}", c.path);
+                    }
                 }
+                0
             }
-            if let Some(snap) = pulled_snapshot(&m) {
-                let _ = fs::remove_dir_all(snap);
+            Err(e) => {
+                ui::err_line(&e);
+                1
             }
-            0
         }
-        Err(e) => {
-            ui::err_line(&e);
-            1
+    } else {
+        match pull_changes(
+            &m.target,
+            &guest_root,
+            &baseline,
+            args.subpath.as_deref(),
+            args.force,
+            &backups,
+            &m.id,
+        ) {
+            Ok(report) => {
+                if report.applied.is_empty() {
+                    println!("(nothing to pull)");
+                } else {
+                    ui::ok_line(&format!(
+                        "pulled {} files into {}",
+                        report.applied.len(),
+                        m.target.display()
+                    ));
+                    for f in &report.applied {
+                        println!("  + {f}");
+                    }
+                    if !report.backed_up.is_empty() {
+                        println!(
+                            "  {} overwritten host files backed up ({}); undo with `burnbox undo {}`",
+                            ui::dim("backup:"),
+                            report.backed_up.len(),
+                            m.id
+                        );
+                    }
+                }
+                if let Some(snap) = pulled_snapshot(&m) {
+                    let _ = fs::remove_dir_all(snap);
+                }
+                0
+            }
+            Err(e) => {
+                ui::err_line(&e);
+                1
+            }
         }
     }
 }
@@ -399,54 +448,69 @@ fn cmd_undo(id: Option<&str>) -> i32 {
     }
 }
 
-fn cmd_burn(args: &cli::BurnArgs) -> i32 {
+/// Result of stopping + deleting sandboxes, without any printing, so both the
+/// CLI (`cmd_burn`) and the MCP server can use it.
+pub struct BurnOutcome {
+    pub burned: Vec<String>,
+    pub warnings: Vec<String>,
+    pub rc: i32,
+}
+
+/// Stops and deletes sandboxes. Never deletes base images: only the per-run
+/// workdir under `state/runs` and the per-run Tart clone. `all = true` also
+/// stops live runs (the CLI's `burn --all`).
+pub fn burn_outcome(args: &cli::BurnArgs) -> BurnOutcome {
+    let mut out = BurnOutcome {
+        burned: Vec::new(),
+        warnings: Vec::new(),
+        rc: 0,
+    };
     let targets: Vec<RunManifest> = if args.all {
         match state::list_manifests() {
             Ok(m) => m,
             Err(e) => {
-                ui::err_line(&e);
-                return 1;
+                out.warnings.push(e);
+                out.rc = 1;
+                return out;
             }
         }
     } else if let Some(id) = &args.run_id {
         match state::resolve_manifest(Some(id)) {
             Ok(m) => vec![m],
             Err(e) => {
-                ui::err_line(&e);
-                return 1;
+                out.warnings.push(e);
+                out.rc = 1;
+                return out;
             }
         }
     } else {
-        ui::err_line("specify a RUN_ID or --all");
-        return 2;
+        out.warnings.push("specify a RUN_ID or --all".into());
+        out.rc = 2;
+        return out;
     };
-    if targets.is_empty() {
-        println!("(nothing to burn)");
-        return 0;
-    }
-    let mut rc = 0;
     for m in &targets {
         if m.status == RunStatus::Running && state::pid_alive(m.pid) && !args.all {
-            ui::warn_line(&format!(
+            out.warnings.push(format!(
                 "{} is still running (pid {}); stop it first or wait for auto-burn",
                 m.id, m.pid
             ));
-            rc = 1;
+            out.rc = 1;
             continue;
         }
-        // Never delete base images: only the per-run workdir under state/runs.
         let runs_root = match state::state_dir() {
             Ok(r) => r,
             Err(e) => {
-                ui::err_line(&e);
-                return 1;
+                out.warnings.push(e);
+                out.rc = 1;
+                return out;
             }
         };
         if m.tier.backend_id() == "tart" && m.backend == "tart" {
             let vm = format!("burnbox-{}", m.id);
             if burnbox_backend::is_protected_base(&vm, &Config::builtin()) {
-                ui::warn_line(&format!("refusing to delete protected base image '{vm}'"));
-                rc = 1;
+                out.warnings
+                    .push(format!("refusing to delete protected base image '{vm}'"));
+                out.rc = 1;
                 continue;
             }
             if std::env::var("PATH")
@@ -464,16 +528,31 @@ fn cmd_burn(args: &cli::BurnArgs) -> i32 {
         }
         if m.workdir.starts_with(&runs_root) && m.workdir != runs_root {
             if let Err(e) = burnbox_safety::safefs::remove_under(&runs_root, &m.workdir) {
-                ui::warn_line(&format!("{}: {e}", m.workdir.display()));
-                rc = 1;
+                out.warnings.push(format!("{}: {e}", m.workdir.display()));
+                out.rc = 1;
             }
         }
         if let Ok(p) = state::manifest_path(&m.id) {
             let _ = fs::remove_file(p);
         }
-        ui::ok_line(&format!("burned {} (base images untouched)", m.id));
+        out.burned.push(m.id.clone());
     }
-    rc
+    out
+}
+
+fn cmd_burn(args: &cli::BurnArgs) -> i32 {
+    let outcome = burn_outcome(args);
+    if outcome.burned.is_empty() && outcome.warnings.is_empty() {
+        println!("(nothing to burn)");
+        return 0;
+    }
+    for w in &outcome.warnings {
+        ui::warn_line(w);
+    }
+    for id in &outcome.burned {
+        ui::ok_line(&format!("burned {} (base images untouched)", id));
+    }
+    outcome.rc
 }
 
 fn cmd_gc() -> i32 {

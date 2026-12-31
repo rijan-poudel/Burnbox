@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "burnbox": {
+      "command": "burnbox",
+      "args": ["mcp"],
+      "env": {
+        "NO_COLOR": "1"
+      }
+    }
+  }
+}

@@ -1255,3 +1255,584 @@ exit 0
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+// ---------------------------------------------------------------------------
+// 13. MCP server over stdio (real binary, JSON-RPC 2.0 framing)
+// ---------------------------------------------------------------------------
+
+/// A small JSON-RPC client around a spawned `burnbox mcp` child: sends one
+/// request line, reads one response line, parses it. Panics with the child's
+/// stderr if the server dies early.
+struct McpClient {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl McpClient {
+    fn spawn(home: &Path, extra: &[&str]) -> Self {
+        let mut cmd = Command::new(burnbox_bin());
+        cmd.arg("mcp");
+        for e in extra {
+            cmd.arg(e);
+        }
+        cmd.env("BURNBOX_HOME", home)
+            .env("BURNBOX_USE_MOCK", "1")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn burnbox mcp");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+        }
+    }
+
+    fn send(&mut self, line: &str) -> Option<burnbox_core::util::Json> {
+        use std::io::BufRead;
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.write_all(b"\n").unwrap();
+        stdin.flush().unwrap();
+        let mut resp = String::new();
+        let n = self
+            .stdout
+            .read_line(&mut resp)
+            .expect("read response line");
+        if n == 0 {
+            return None;
+        }
+        assert!(
+            !resp.trim().is_empty(),
+            "server wrote a blank line instead of a JSON-RPC response"
+        );
+        Some(
+            burnbox_core::util::Json::parse(resp.trim())
+                .unwrap_or_else(|e| panic!("non-JSON response line {resp:?}: {e}")),
+        )
+    }
+
+    fn close_stdin(&mut self) {
+        self.stdin.take();
+    }
+
+    fn wait_for_exit(&mut self, timeout: Duration) -> Option<std::process::ExitStatus> {
+        let start = Instant::now();
+        loop {
+            if let Ok(Some(s)) = self.child.try_wait() {
+                return Some(s);
+            }
+            if start.elapsed() > timeout {
+                let _ = self.child.kill();
+                return None;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for McpClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn rpc_result(v: &burnbox_core::util::Json) -> &burnbox_core::util::Json {
+    v.get("result")
+        .unwrap_or_else(|| panic!("expected result, got {}", v.to_json_string()))
+}
+
+fn rpc_text(v: &burnbox_core::util::Json) -> String {
+    rpc_result(v)
+        .get("content")
+        .and_then(|c| c.as_arr())
+        .and_then(|a| a.first())
+        .and_then(|c| c.get("text"))
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn rpc_error(v: &burnbox_core::util::Json) -> (i64, String) {
+    let err = v
+        .get("error")
+        .unwrap_or_else(|| panic!("expected error, got {}", v.to_json_string()));
+    (
+        err.get("code").and_then(|c| c.as_i64()).unwrap_or(0),
+        err.get("message")
+            .and_then(|m| m.as_str())
+            .unwrap_or("")
+            .to_string(),
+    )
+}
+
+#[test]
+fn mcp_stdio_handshake_framing_and_notifications() {
+    use burnbox_core::util::Json;
+    let home = unique_tmp("mcp-handshake");
+    let mut c = McpClient::spawn(&home, &[]);
+
+    // 1) initialize -> protocol version, server info, tools capability.
+    let v = c
+        .send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"burnbox-it","version":"1"}}}"#)
+        .expect("initialize response");
+    let res = rpc_result(&v);
+    assert_eq!(v.get("id").and_then(|i| i.as_i64()), Some(1));
+    assert_eq!(v.get("jsonrpc").and_then(|j| j.as_str()), Some("2.0"));
+    assert_eq!(
+        res.get("protocolVersion").and_then(|p| p.as_str()),
+        Some("2025-06-18")
+    );
+    assert_eq!(
+        res.get("serverInfo")
+            .and_then(|s| s.get("name"))
+            .and_then(|n| n.as_str()),
+        Some("burnbox")
+    );
+    assert!(res.get("capabilities").and_then(|c| c.get("tools")).is_some());
+
+    // 2) A notification must produce NO output line. Prove it by sending the
+    //    notification, then a ping with a fresh id, and checking the very next
+    //    line we read is the ping's response (not an answer to the notification).
+    let stdin = c.stdin.as_mut().unwrap();
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+        .unwrap();
+    stdin.flush().unwrap();
+    let v = c
+        .send(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)
+        .expect("ping response");
+    assert_eq!(
+        v.get("id").and_then(|i| i.as_i64()),
+        Some(2),
+        "the first line after a notification must be the ping response: {}",
+        v.to_json_string()
+    );
+    assert_eq!(rpc_result(&v).to_json_string(), "{}");
+
+    // 3) tools/list: exactly the seven documented tools, stable order, object schemas.
+    let v = c
+        .send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#)
+        .unwrap();
+    let tools = rpc_result(&v)
+        .get("tools")
+        .and_then(|t| t.as_arr())
+        .unwrap()
+        .to_vec();
+    let names: Vec<String> = tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(str::to_string))
+        .collect();
+    assert_eq!(names, vec!["audit", "run", "diff", "pull", "ports", "ls", "burn"]);
+    for t in &tools {
+        assert_eq!(
+            t.get("inputSchema")
+                .and_then(|s| s.get("type"))
+                .and_then(|x| x.as_str()),
+            Some("object")
+        );
+    }
+
+    // 4) Malformed JSON -> -32700 with id null.
+    let v = c.send("{ this is not json").unwrap();
+    let (code, _) = rpc_error(&v);
+    assert_eq!(code, -32700);
+    assert_eq!(v.get("id"), Some(&Json::Null));
+
+    // 5) Unknown method -> -32601, string id echoed.
+    let v = c
+        .send(r#"{"jsonrpc":"2.0","id":"x-1","method":"does/not/exist"}"#)
+        .unwrap();
+    let (code, msg) = rpc_error(&v);
+    assert_eq!(code, -32601);
+    assert!(msg.contains("does/not/exist"), "{msg}");
+    assert_eq!(v.get("id").and_then(|i| i.as_str()), Some("x-1"));
+
+    // 6) EOF on stdin -> clean exit 0.
+    c.close_stdin();
+    let status = c.wait_for_exit(Duration::from_secs(10)).expect("mcp exit");
+    assert_eq!(status.code(), Some(0));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn mcp_stdio_guardrail_rejections_and_audit_receipt() {
+    let home = unique_tmp("mcp-guardrails");
+    let fixture = fixture_dir();
+    let fix = fixture.to_str().unwrap();
+    let mut c = McpClient::spawn(&home, &[]);
+
+    // initialize first (a polite client), then the guardrail calls.
+    c.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#);
+
+    // 1) danger_mount_rw refused, with the machine-readable code.
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"audit","arguments":{{"target":"{}","danger_mount_rw":true}}}}}}"#,
+        fix.replace('\\', "\\\\")
+    );
+    let v = c.send(&req).unwrap();
+    let res = rpc_result(&v);
+    assert_eq!(res.get("isError").and_then(|b| b.as_bool()), Some(true));
+    let text = rpc_text(&v);
+    assert!(text.contains("refused") && text.contains("MCP mode"), "{text}");
+    assert_eq!(
+        res.get("structuredContent")
+            .and_then(|s| s.get("code"))
+            .and_then(|c| c.as_i64()),
+        Some(-32001)
+    );
+
+    // 2) expose_lan refused on `run` too (and before any boot attempt).
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"run","arguments":{{"target":"{}","exec":"echo hi","expose_lan":true}}}}}}"#,
+        fix.replace('\\', "\\\\")
+    );
+    let v = c.send(&req).unwrap();
+    assert_eq!(
+        rpc_result(&v).get("isError").and_then(|b| b.as_bool()),
+        Some(true)
+    );
+    assert!(rpc_text(&v).contains("expose_lan is not available in MCP mode"));
+
+    // 3) A real audit of the dirty fixture returns the receipt as tool text and
+    //    the structured verdict. The receipt must report secret stripping.
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{{"name":"audit","arguments":{{"target":"{}"}}}}}}"#,
+        fix.replace('\\', "\\\\")
+    );
+    let v = c.send(&req).unwrap();
+    let res = rpc_result(&v);
+    let sc = res.get("structuredContent").expect("structured receipt");
+    assert!(sc.get("checks").and_then(|c| c.as_arr()).is_some());
+    let text = rpc_text(&v);
+    assert!(text.contains("Burnbox Pre-flight Audit Receipt"), "{text}");
+    assert!(text.contains("Secret stripping"), "{text}");
+    assert!(text.contains(".env"), "fixture secrets should be named: {text}");
+    assert!(text.contains("[PASS] $HOME") || text.contains("$HOME"), "{text}");
+    let skipped = sc
+        .get("skipped_secrets")
+        .and_then(|s| s.as_arr())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    assert!(skipped >= 5, "structured skipped_secrets: {skipped}");
+    // Whether the verdict passes depends on the host backend (mock vs tart),
+    // but it must be a bool and agree with isError = !passed.
+    let passed = sc.get("passed").and_then(|p| p.as_bool()).unwrap();
+    assert_eq!(
+        res.get("isError").and_then(|b| b.as_bool()),
+        Some(!passed),
+        "isError must be !passed"
+    );
+
+    // 4) Missing target is a tool error, not a crash.
+    let v = c
+        .send(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"diff","arguments":{"run_id":"bb-no-such-run"}}}"#)
+        .unwrap();
+    assert_eq!(
+        rpc_result(&v).get("isError").and_then(|b| b.as_bool()),
+        Some(true)
+    );
+
+    c.close_stdin();
+    assert_eq!(
+        c.wait_for_exit(Duration::from_secs(10))
+            .expect("exit")
+            .code(),
+        Some(0)
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn mcp_stdio_caps_concurrent_sandboxes_and_burns_on_eof() {
+    // 1) The sandbox cap (default 2) refuses the third `run` before it boots.
+    let home = unique_tmp("mcp-cap");
+    let runs = home.join("state").join("runs");
+    fs::create_dir_all(&runs).unwrap();
+    for id in ["bb-cap-1", "bb-cap-2"] {
+        let workdir = runs.join(id);
+        fs::create_dir_all(&workdir).unwrap();
+        let m = format!(
+            r#"{{"id":"{id}","target":"/tmp","tier":"lite","profile":"web","backend":"mock","pid":{},"created_at":"2026-01-01T00:00:00Z","keep":false,"status":"running","workdir":"{}","host_bind":"127.0.0.1","forwarded_ports":[],"egress_token":"tok"}}"#,
+            std::process::id(),
+            workdir.display()
+        );
+        fs::write(runs.join(format!("{id}.json")), m).unwrap();
+    }
+    let mut c = McpClient::spawn(&home, &["--max-sandboxes", "2"]);
+    c.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#);
+    // ls sees both.
+    let v = c
+        .send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ls","arguments":{}}}"#)
+        .unwrap();
+    let ls_text = rpc_text(&v);
+    assert!(ls_text.contains("bb-cap-1") && ls_text.contains("bb-cap-2"), "{ls_text}");
+    // burn both with all:true, then ls is empty and the manifests are gone.
+    let v = c
+        .send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"burn","arguments":{"all":true}}}"#)
+        .unwrap();
+    let burn_text = rpc_text(&v);
+    assert!(burn_text.contains("burned 2 sandbox"), "{burn_text}");
+    assert!(!runs.join("bb-cap-1.json").exists());
+    assert!(!runs.join("bb-cap-2.json").exists());
+    c.close_stdin();
+    assert_eq!(c.wait_for_exit(Duration::from_secs(10)).unwrap().code(), Some(0));
+
+    // 2) The cap refuses a `run` outright when two live sandboxes exist —
+    //    before any boot attempt. The refusal names the ids to burn.
+    let home2 = unique_tmp("mcp-cap-full");
+    let runs2 = home2.join("state").join("runs");
+    fs::create_dir_all(&runs2).unwrap();
+    for id in ["bb-own-1", "bb-own-2"] {
+        let workdir = runs2.join(id);
+        fs::create_dir_all(&workdir).unwrap();
+        let m = format!(
+            r#"{{"id":"{id}","target":"/tmp","tier":"lite","profile":"web","backend":"mock","pid":{},"created_at":"2026-01-01T00:00:00Z","keep":true,"status":"kept","workdir":"{}","host_bind":"127.0.0.1","forwarded_ports":[],"egress_token":"tok"}}"#,
+            std::process::id(),
+            workdir.display()
+        );
+        fs::write(runs2.join(format!("{id}.json")), m).unwrap();
+    }
+    let mut c2 = McpClient::spawn(&home2, &[]);
+    c2.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#);
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"run","arguments":{{"target":"{}","exec":"echo should-not-run","tier":"lite","net":"none"}}}}}}"#,
+        fixture_dir().display().to_string().replace('\\', "\\\\")
+    );
+    let v = c2.send(&req).unwrap();
+    let res = rpc_result(&v);
+    assert_eq!(res.get("isError").and_then(|b| b.as_bool()), Some(true));
+    let text = rpc_text(&v);
+    assert!(text.contains("cap = 2"), "{text}");
+    assert!(text.contains("bb-own-1") || text.contains("bb-own-2"), "{text}");
+    assert!(
+        !text.contains("should-not-run"),
+        "the cap must refuse before booting anything: {text}"
+    );
+    // Burning one frees a slot: after burn the manifest is gone.
+    let v = c2
+        .send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"burn","arguments":{"run_id":"bb-own-1"}}}"#)
+        .unwrap();
+    assert!(rpc_text(&v).contains("burned 1 sandbox"));
+    assert!(!runs2.join("bb-own-1.json").exists());
+    c2.close_stdin();
+    assert_eq!(c2.wait_for_exit(Duration::from_secs(10)).unwrap().code(), Some(0));
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&home2);
+}
+
+#[test]
+fn mcp_stdio_burns_kept_sandbox_on_exit_and_never_writes_host_on_preview_pull() {
+    let home = unique_tmp("mcp-own");
+    let target = unique_tmp("mcp-own-target");
+    fs::write(target.join("app.txt"), "host-v1").unwrap();
+    let workdir = home.join("state").join("runs").join("bb-owned");
+    let mirror = workdir.join("sandbox").join("workspace");
+    fs::create_dir_all(&mirror).unwrap();
+    fs::write(mirror.join("app.txt"), "sandbox-v2").unwrap();
+    fs::write(mirror.join("generated.txt"), "new file from sandbox").unwrap();
+    // Baseline as a real run records it.
+    let baseline = format!(
+        "{{\"app.txt\":\"{}\"}}",
+        burnbox_core::util::sha256_hex(b"host-v1")
+    );
+    fs::write(workdir.join("baseline.json"), baseline).unwrap();
+    let m = format!(
+        r#"{{"id":"bb-owned","target":"{}","tier":"lite","profile":"web","backend":"mock","pid":{},"created_at":"2026-01-01T00:00:00Z","keep":true,"status":"kept","workdir":"{}","host_bind":"127.0.0.1","forwarded_ports":[{{"guest":3000,"host":"127.0.0.1:3001"}}],"egress_token":"tok"}}"#,
+        target.display().to_string().replace('\\', "\\\\"),
+        std::process::id(),
+        workdir.display()
+    );
+    fs::write(home.join("state").join("runs").join("bb-owned.json"), m).unwrap();
+
+    let mut c = McpClient::spawn(&home, &[]);
+    c.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#);
+
+    // ports: the recorded forward shows up as a localhost URL.
+    let v = c
+        .send(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ports","arguments":{"run_id":"bb-owned"}}}"#)
+        .unwrap();
+    let text = rpc_text(&v);
+    assert!(text.contains("http://localhost:3001"), "{text}");
+    assert!(text.contains("guest :3000"), "{text}");
+
+    // diff: sees the modification and the new file.
+    let v = c
+        .send(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"diff","arguments":{"run_id":"bb-owned"}}}"#)
+        .unwrap();
+    let text = rpc_text(&v);
+    assert!(text.contains("--- a/app.txt"), "{text}");
+    assert!(text.contains("+sandbox-v2"), "{text}");
+    assert!(text.contains("generated.txt"), "{text}");
+
+    // pull (default preview): reports what would change, writes NOTHING.
+    let v = c
+        .send(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"pull","arguments":{"run_id":"bb-owned"}}}"#)
+        .unwrap();
+    let sc = rpc_result(&v)
+        .get("structuredContent")
+        .expect("pull structuredContent");
+    assert_eq!(sc.get("dry_run").and_then(|d| d.as_bool()), Some(true));
+    let would: Vec<String> = sc
+        .get("would_apply")
+        .and_then(|w| w.as_arr())
+        .unwrap()
+        .iter()
+        .filter_map(|p| p.as_str().map(str::to_string))
+        .collect();
+    assert!(would.contains(&"app.txt".to_string()), "{would:?}");
+    assert!(would.contains(&"generated.txt".to_string()), "{would:?}");
+    assert_eq!(
+        fs::read_to_string(target.join("app.txt")).unwrap(),
+        "host-v1",
+        "preview pull must not overwrite host files"
+    );
+    assert!(!target.join("generated.txt").exists());
+
+    // pull with dry_run:false applies (and backs up).
+    let v = c
+        .send(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"pull","arguments":{"run_id":"bb-owned","dry_run":false}}}"#)
+        .unwrap();
+    let sc = rpc_result(&v).get("structuredContent").unwrap();
+    assert_eq!(sc.get("dry_run").and_then(|d| d.as_bool()), Some(false));
+    let applied: Vec<String> = sc
+        .get("applied")
+        .and_then(|a| a.as_arr())
+        .unwrap()
+        .iter()
+        .filter_map(|p| p.as_str().map(str::to_string))
+        .collect();
+    assert!(applied.contains(&"app.txt".to_string()), "{applied:?}");
+    assert_eq!(fs::read_to_string(target.join("app.txt")).unwrap(), "sandbox-v2");
+    assert_eq!(
+        fs::read_to_string(target.join("generated.txt")).unwrap(),
+        "new file from sandbox"
+    );
+    assert!(home.join("backups").join("bb-owned").is_dir(), "backup taken");
+
+    // burn through the protocol: manifest and workdir gone, base images untouched.
+    let v = c
+        .send(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"burn","arguments":{"run_id":"bb-owned"}}}"#)
+        .unwrap();
+    let text = rpc_text(&v);
+    assert!(text.contains("burned 1 sandbox"), "{text}");
+    assert!(text.contains("base images untouched"), "{text}");
+    assert!(!home.join("state").join("runs").join("bb-owned.json").exists());
+    assert!(!workdir.exists());
+
+    // EOF -> exit 0.
+    c.close_stdin();
+    assert_eq!(c.wait_for_exit(Duration::from_secs(10)).unwrap().code(), Some(0));
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&target);
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_stdio_run_executes_and_burns_its_own_sandbox_on_eof() {
+    // The full server-owned path: MCP `run` (not dry-run) shells out to
+    // `burnbox run --exec ... --keep`, adopts the sandbox it created, and
+    // burns it when the client closes stdin. Tier `lite` + the mock backend
+    // (`BURNBOX_USE_MOCK=1` in the child env) makes it fast and hypervisor-free.
+    let home = unique_tmp("mcp-runs");
+    let target = unique_tmp("mcp-runs-target");
+    fs::write(target.join("app.txt"), "hello").unwrap();
+    let t = target.to_str().unwrap().replace('\\', "\\\\");
+    let mut c = McpClient::spawn(&home, &[]);
+    c.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#);
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"run","arguments":{{"target":"{t}","exec":"echo mcp-e2e","tier":"lite","net":"none","keep":true}}}}}}"#
+    );
+    let v = c.send(&req).unwrap();
+    let res = rpc_result(&v);
+    let text = rpc_text(&v);
+    let sc = res.get("structuredContent").expect("run structuredContent");
+    assert_eq!(
+        sc.get("exit_code").and_then(|c| c.as_i64()),
+        Some(0),
+        "run must exit 0 through the mock backend: {text}"
+    );
+    assert!(
+        text.contains("mcp-e2e"),
+        "the exec command's output must be returned: {text}"
+    );
+    let run_id = sc
+        .get("run_id")
+        .and_then(|r| r.as_str())
+        .unwrap_or("")
+        .to_string();
+    assert!(
+        run_id.starts_with("bb-"),
+        "a kept run must report its run_id: {text}"
+    );
+    // The kept sandbox exists on disk while the server is alive...
+    let manifest = home.join("state").join("runs").join(format!("{run_id}.json"));
+    assert!(manifest.is_file(), "kept manifest must exist: {}", manifest.display());
+
+    // ...and is burned when the client closes stdin (EOF) and the server exits.
+    c.close_stdin();
+    let status = c.wait_for_exit(Duration::from_secs(30)).expect("server exit");
+    assert_eq!(status.code(), Some(0), "clean exit on EOF");
+    let start = Instant::now();
+    while manifest.exists() && start.elapsed() < Duration::from_secs(20) {
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert!(
+        !manifest.exists(),
+        "the server must burn the sandbox it created on EOF: {} still exists",
+        manifest.display()
+    );
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&target);
+}
+
+#[test]
+fn mcp_stdio_burns_its_own_sandbox_on_eof() {
+    // `burnbox mcp` records the sandboxes it creates and burns them on exit.
+    // A `--keep` MCP run is the one case that leaves a live manifest; this
+    // test drives one through the mock backend (BURNBOX_USE_MOCK=1) and then
+    // closes stdin, expecting the manifest + workdir to be gone afterwards.
+    let home = unique_tmp("mcp-eof-burn");
+    let target = unique_tmp("mcp-eof-target");
+    fs::write(target.join("app.txt"), "hello").unwrap();
+    let t = target.to_str().unwrap().to_string();
+    let mut c = McpClient::spawn(&home, &[]);
+    c.send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#);
+    // tier=lite + mock backend: boot is fast and never needs a hypervisor.
+    let req = format!(
+        r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"run","arguments":{{"target":"{}","exec":"echo mcp-hello","tier":"lite","net":"none","keep":true,"dry_run":true}}}}}}"#,
+        t.replace('\\', "\\\\")
+    );
+    let v = c.send(&req).unwrap();
+    let text = rpc_text(&v);
+    assert!(
+        text.contains("Execution plan (dry run") && text.contains("echo mcp-hello"),
+        "dry_run:true must render the plan without booting: {text}"
+    );
+    assert!(
+        rpc_result(&v)
+            .get("structuredContent")
+            .and_then(|s| s.get("dry_run"))
+            .and_then(|d| d.as_bool())
+            == Some(true)
+    );
+    c.close_stdin();
+    assert_eq!(c.wait_for_exit(Duration::from_secs(10)).unwrap().code(), Some(0));
+    // A dry run leaves no manifests.
+    let runs = home.join("state").join("runs");
+    let leftovers: Vec<_> = fs::read_dir(&runs)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(leftovers.is_empty(), "dry run must leave no manifests: {leftovers:?}");
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&target);
+}

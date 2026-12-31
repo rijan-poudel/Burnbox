@@ -42,6 +42,13 @@ burnbox run . --open
 burnbox run . --profile agent --exec "rm -rf /"
 ```
 
+Driving Burnbox from a coding agent (Claude Code, Codex, Cursor)? The same
+binary is an MCP server:
+
+```sh
+burnbox mcp
+```
+
 To inspect a repo without booting anything (the PASS/WARN/FAIL security receipt
 on the synthetic fixture in this checkout):
 
@@ -275,6 +282,103 @@ explicit command that may run Homebrew, `sudo` (Softnet's SUID bit) and
 
 ---
 
+## MCP server (Claude Code, Codex, Cursor)
+
+`burnbox mcp` is a Model Context Protocol server: JSON-RPC 2.0 over stdio,
+newline-delimited, zero external crates. It exposes seven tools to an agent:
+
+| Tool | What it does |
+| :--- | :--- |
+| `audit` | Pre-flight PASS/WARN/FAIL receipt + structured verdict; never boots |
+| `run` | Boot a sandbox, sync the sanitized target, run `exec` inside it, return exit code + output |
+| `diff` | Unified diff of what changed inside the sandbox |
+| `pull` | Copy reviewed changes back — **preview only by default** (`dry_run:false` applies, with a lossless backup) |
+| `ports` | Forwarded `http://localhost:…` URLs |
+| `ls` | List sandboxes (id, status, tier, pid, liveness, target) |
+| `burn` | Stop + delete a sandbox (base images are never touched) |
+
+What is still true in MCP mode:
+
+- **Phase 1 uses `tart exec`, not SSH.** Tier 2/3 talks to the guest through the
+  Tart CLI (`tart exec` for commands, `tart run` for the VM); there is no
+  sshd and no SSH key in the guest.
+- **No host directory is ever mounted.** There is no read-write mount to enable:
+  `--danger-mount-rw` is not an option, and MCP mode refuses the JSON argument
+  `danger_mount_rw` (and refuses the flag if it appears inside any string).
+- **No LAN exposure.** Port proxies bind `127.0.0.1` only; MCP mode never sets
+  `--expose-lan` and refuses the JSON argument `expose_lan`.
+- **Concurrency cap.** At most `--max-sandboxes` (default **2**) live sandboxes on
+  the host (running or kept, whether started by the server or by the CLI). `run`
+  is refused before booting when the cap is reached, and the refusal names the
+  ids to burn.
+- **Exec timeout.** `run` has a default **120 s** wall-clock timeout
+  (`--exec-timeout SECS`, ceiling 600 s). On timeout the server sends the child
+  `burnbox run` a SIGTERM, letting its own cleanup burn the sandbox; the call
+  returns `refused: burnbox run did not complete …` with a timeout error code.
+- **Clean burn on exit and on EOF.** Sandboxes the server created are burned when
+  the client closes stdin (EOF) and on SIGINT/SIGTERM; nothing is left running.
+- **`pull` never writes by default.** It previews (which files would change);
+  only `dry_run:false` applies, with the baseline conflict check + backup, so
+  `burnbox undo <run-id>` restores the host.
+
+### Claude Code
+
+Project-scoped `.mcp.json` (this repository ships one — copy it into your own
+project, or add the server with the CLI):
+
+```sh
+claude mcp add burnbox -- burnbox mcp
+```
+
+```json
+{
+  "mcpServers": {
+    "burnbox": {
+      "command": "burnbox",
+      "args": ["mcp"],
+      "env": { "NO_COLOR": "1" }
+    }
+  }
+}
+```
+
+### Codex
+
+`~/.codex/config.toml` (or `.codex/config.toml` in a trusted project) — note the
+TOML table name is `mcp_servers`, not `mcpServers`:
+
+```sh
+codex mcp add burnbox -- burnbox mcp
+```
+
+```toml
+[mcp_servers.burnbox]
+command = "burnbox"
+args = ["mcp"]
+```
+
+### Cursor
+
+`.cursor/mcp.json` in the project, or `~/.cursor/mcp.json` globally:
+
+```json
+{
+  "mcpServers": {
+    "burnbox": {
+      "command": "burnbox",
+      "args": ["mcp"],
+      "env": { "NO_COLOR": "1" }
+    }
+  }
+}
+```
+
+If `burnbox` is not on the agent's `PATH`, use the absolute path from
+`command -v burnbox` as `command`. Options (`burnbox mcp --max-sandboxes 2
+--exec-timeout 120`) go in `args`.
+
+---
+
 ## Why Burnbox
 
 Running `npm install` from a stranger's repo, opening a take-home test, double-clicking a random `.dmg`, or letting an AI agent run autonomous commands are all the same problem: **untrusted code on your machine.**
@@ -327,6 +431,9 @@ burnbox pull [run-id] [subpath]         Copy reviewed changes back (with lossles
 burnbox undo [run-id]                   Lossless rollback of the last `burnbox pull`
 burnbox burn [run-id | --all]           Stop & delete ephemeral clones (protects base images)
 burnbox gc                              Reap orphaned/crashed sandboxes
+burnbox mcp [--max-sandboxes N] [--exec-timeout SECS]
+                                        MCP server (JSON-RPC 2.0 over stdio) for coding agents:
+                                        audit, run, diff, pull, ports, ls, burn
 ```
 
 ---
@@ -370,6 +477,7 @@ burnbox gc                              Reap orphaned/crashed sandboxes
 - **Proctoring apps.** Burnbox **never** ships anti-VM spoofing. HackerRank's browser-based Secure Mode and Proctor Mode do not block VMs; **HackerRank Desktop App Mode** (employer opt-in) explicitly prevents launching inside a VM. If a recruiter requires Desktop App Mode, ask for a browser test or use a clean dedicated machine. See [docs/PROCTORING.md](docs/PROCTORING.md).
 - **Nested virtualization on Apple Silicon.** `Virtualization.framework` supports nested hardware virtualization only for **Linux ARM64 guests on M4+** — never for macOS guests (`HV_UNSUPPORTED`). That is why Android/KVM workloads route to Tier 2 (`linux`), never Tier 3. See [docs/ANDROID.md](docs/ANDROID.md).
 - **GPU.** `--gpu` requests `virtio-gpu` + Venus/MoltenVK acceleration (Phase 2 embedded backend). With the Phase 1 Tart backend it is a request that must be verified against the base image; Burnbox says so in the receipt instead of pretending.
+- **Guest transport, Phase 1.** Tier 2/3 command execution is `tart exec` and the VM itself is `tart run` — no SSH server or SSH key is involved. A static `burnbox-init` over `virtio-vsock` is a Phase 2 item.
 - **Tier 1 is process-level.** `lite` shares the host kernel. It is a fast lane for a single script with `--net none`, not a substitute for a separate-kernel VM on untrusted binaries.
 - **Linux hosts, Phase 1.** Tier 1 (`bwrap --unshare-net`, offline) works today. Tier 2/3 via Tart is macOS-only in Phase 1; a native Linux KVM backend is Phase 2. Prebuilt binaries cover macOS Apple Silicon (arm64), Linux x86_64 and Linux arm64; Intel Macs and other Linux arches build from source (`sh install.sh --from-source`).
 - **Docker.** The container gives you the CLI, audit receipt, sanitizer, and `--dry-run` plan anywhere. Real VM boot (Tart) needs macOS on the host, so inside a Linux container the receipt correctly shows `[FAIL] Backend` and refuses to boot — or use the deterministic mock backend (`BURNBOX_USE_MOCK=1`) to explore the lifecycle.

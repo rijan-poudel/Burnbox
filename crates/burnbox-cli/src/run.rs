@@ -252,65 +252,58 @@ fn build_plan(
     })
 }
 
-/// Prints the plan, tolerating a closed stdout pipe (`burnbox audit ... | head`).
-fn print_plan_safe(plan: &Plan) -> bool {
-    use std::io::{self, Write as IoWrite};
-    let mut buf: Vec<u8> = Vec::new();
-    {
-        // Mirror print_plan into a buffer by capturing via a helper closure.
-        struct Cap<'a>(&'a mut Vec<u8>);
-        impl<'a> IoWrite for Cap<'a> {
-            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                self.0.extend_from_slice(data);
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        // Run the same rendering logic against the buffer.
-        let spec = &plan.spec;
-        let mut w = Cap(&mut buf);
-        let _ = writeln!(w, "burnbox run — {}", spec.target.display());
-        let _ = writeln!(
-            w,
-            "  route: tier={} ({}) profile={} net={} target is {}",
-            spec.tier,
-            spec.tier.description(),
-            spec.profile,
-            spec.net_mode,
-            if spec.target.is_dir() { "a directory" } else { "a file" }
-        );
-        if !plan.decision_signals.is_empty() {
-            let _ = writeln!(w, "  signals: {}", plan.decision_signals.join("; "));
-        }
-        let _ = writeln!(
-            w,
-            "  envelope: {} vCPU / {} RAM / {} disk / host bind {}",
-            spec.max_cpus, spec.max_mem, spec.max_disk, spec.host_bind
-        );
-        let _ = writeln!(w, "  backend: backend={}", plan.backend_id);
-        let _ = writeln!(
-            w,
-            "  sync: {} files, {} bytes in sanitized tar",
-            plan.sanitize.included.len(),
-            plan.tar.len()
-        );
-        let _ = writeln!(w);
-        let _ = writeln!(w, "{}", ui::render_audit(&plan.audit));
-        let _ = writeln!(w, "{}", ui::bold("Skipped secrets"));
-        let _ = write!(w, "{}", ui::render_skipped_secrets(&plan.sanitize));
-        if !plan.prereq_hints.is_empty() {
-            let _ = writeln!(w);
-            let _ = writeln!(w, "{}", ui::bold("Backend fix"));
-            for h in &plan.prereq_hints {
-                let _ = writeln!(w, "  {} {}", ui::dim("fix:"), h);
-            }
+/// Renders the run plan + audit receipt to a String (shared by the terminal
+/// printer and the MCP server, which returns it as the `audit` tool's text).
+fn render_plan(plan: &Plan) -> String {
+    use std::fmt::Write as FmtWrite;
+    let spec = &plan.spec;
+    let mut buf = String::new();
+    let _ = writeln!(buf, "burnbox run — {}", spec.target.display());
+    let _ = writeln!(
+        buf,
+        "  route: tier={} ({}) profile={} net={} target is {}",
+        spec.tier,
+        spec.tier.description(),
+        spec.profile,
+        spec.net_mode,
+        if spec.target.is_dir() { "a directory" } else { "a file" }
+    );
+    if !plan.decision_signals.is_empty() {
+        let _ = writeln!(buf, "  signals: {}", plan.decision_signals.join("; "));
+    }
+    let _ = writeln!(
+        buf,
+        "  envelope: {} vCPU / {} RAM / {} disk / host bind {}",
+        spec.max_cpus, spec.max_mem, spec.max_disk, spec.host_bind
+    );
+    let _ = writeln!(buf, "  backend: backend={}", plan.backend_id);
+    let _ = writeln!(
+        buf,
+        "  sync: {} files, {} bytes in sanitized tar",
+        plan.sanitize.included.len(),
+        plan.tar.len()
+    );
+    let _ = writeln!(buf);
+    let _ = writeln!(buf, "{}", ui::render_audit(&plan.audit));
+    let _ = writeln!(buf, "{}", ui::bold("Skipped secrets"));
+    let _ = write!(buf, "{}", ui::render_skipped_secrets(&plan.sanitize));
+    if !plan.prereq_hints.is_empty() {
+        let _ = writeln!(buf);
+        let _ = writeln!(buf, "{}", ui::bold("Backend fix"));
+        for h in &plan.prereq_hints {
+            let _ = writeln!(buf, "  {} {}", ui::dim("fix:"), h);
         }
     }
+    buf
+}
+
+/// Prints the plan, tolerating a closed stdout pipe (`burnbox audit ... | head`).
+fn print_plan_safe(plan: &Plan) -> bool {
+    use std::io::Write as IoWrite;
+    let buf = render_plan(plan);
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
-    lock.write_all(&buf).is_ok() && lock.flush().is_ok()
+    lock.write_all(buf.as_bytes()).is_ok() && lock.flush().is_ok()
 }
 
 fn fail_closed(plan: &Plan) -> Option<i32> {
@@ -352,16 +345,37 @@ fn check_cpu() -> i32 {
     }
 }
 
+/// Exit code + printed error of `burnbox audit`, before the receipt.
 pub fn cmd_audit(args: &AuditArgs) -> i32 {
-    let target = match resolve_target(args.target.as_deref()) {
-        Ok(t) => t,
+    match audit_capture(args) {
+        Ok(outcome) => {
+            print!("{}", outcome.text);
+            if outcome.report.passed {
+                0
+            } else {
+                1
+            }
+        }
         Err(e) => {
             ui::err_line(&e);
-            return 2;
+            2
         }
-    };
+    }
+}
+
+/// Captured result of an audit: the rendered receipt text plus the structured
+/// report (used by the MCP server so it can return both).
+pub struct AuditOutcome {
+    pub text: String,
+    pub report: AuditReport,
+}
+
+/// Builds the plan and renders the audit receipt without printing it.
+/// `Err` carries a bad-invocation message (missing target, invalid envelope).
+pub fn audit_capture(args: &AuditArgs) -> Result<AuditOutcome, String> {
+    let target = resolve_target(args.target.as_deref())?;
     let id = format!("bb-audit-{}", std::process::id());
-    let plan = match build_plan(
+    let plan = build_plan(
         &id,
         &target,
         args.tier,
@@ -384,21 +398,11 @@ pub fn cmd_audit(args: &AuditArgs) -> i32 {
         &[],
         None,
         None,
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            ui::err_line(&e);
-            return 2;
-        }
-    };
-    if !print_plan_safe(&plan) {
-        return 0;
-    }
-    if plan.audit.passed {
-        0
-    } else {
-        1
-    }
+    )?;
+    Ok(AuditOutcome {
+        text: render_plan(&plan),
+        report: plan.audit.clone(),
+    })
 }
 
 struct CleanupGuard {
@@ -1003,6 +1007,240 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
     // Mark cleanup complete so Drop does not run it twice.
     armed.store(false, Ordering::SeqCst);
     130
+}
+
+/// MCP `run` with `dry_run: true`: renders the plan + dry-run execution plan
+/// into a string instead of printing it. Returns `(text, ok)` where `ok` is
+/// the audit verdict (false = would have refused to boot).
+pub fn run_dry_run_capture(args: &RunArgs) -> (String, bool) {
+    let target = match resolve_target(args.target.as_deref()) {
+        Ok(t) => t,
+        Err(e) => return (format!("error: {e}"), false),
+    };
+    let id = format!("bb-dryrun-{}", std::process::id());
+    let plan = match build_plan(
+        &id,
+        &target,
+        args.tier,
+        args.profile,
+        args.net,
+        &args.allow,
+        &args.allow_upload,
+        args.gpu,
+        args.clipboard,
+        args.max_mem.clone(),
+        args.max_cpus,
+        args.max_disk.clone(),
+        &args.ports,
+        args.keep,
+        true,
+        false,
+        args.include_deps,
+        args.expose_lan,
+        args.fast,
+        &args.env,
+        args.exec.clone(),
+        args.cmd.clone(),
+    ) {
+        Ok(p) => p,
+        Err(e) => return (format!("error: {e}"), false),
+    };
+    let mut out = render_plan(&plan);
+    out.push('\n');
+    out.push_str("Execution plan (dry run — no VM is booted)\n");
+    out.push_str(&format!(
+        "  backend: {} ({})\n  1. create_instance  → {}\n",
+        plan.backend_id,
+        plan.spec.tier.description(),
+        plan.spec.workdir.display()
+    ));
+    out.push_str(&format!(
+        "  2. start            → {} (egress proxy, per-run token auth, net={})\n  3. sync_in          → {} sanitized bytes, one-way tar stream (no $HOME mounts)\n",
+        plan.backend_id,
+        plan.spec.net_mode,
+        plan.tar.len()
+    ));
+    if let Some(cmd) = &plan.spec.exec_cmd {
+        out.push_str(&format!("  4. exec             → {cmd}\n"));
+    } else {
+        match &plan.run_cmd {
+            Some(cmd) => out.push_str(&format!(
+                "  4. launch + watch   → {cmd} ({})\n",
+                if plan.run_cmd_detected {
+                    "auto-detected"
+                } else {
+                    "--cmd"
+                }
+            )),
+            None => out.push_str("  4. watch ports      → no run command detected\n"),
+        }
+    }
+    out.push_str(&format!(
+        "  5. cleanup          → {}\n",
+        if plan.spec.keep {
+            "stop + keep delta overlay (--keep); `burnbox pull` / `burnbox burn <id>`"
+        } else {
+            "stop + destroy sandbox + remove manifest (auto-burn)"
+        }
+    ));
+    let ok = plan.audit.passed;
+    if ok {
+        out.push_str("✓ dry run complete — plan is valid, nothing was booted\n");
+    } else {
+        out.push_str("✗ refusing to boot — isolation invariants failed (fail closed)\n");
+        for c in &plan.audit.checks {
+            if c.status == burnbox_core::types::CheckStatus::Fail {
+                out.push_str(&format!("    - {}: {}\n", c.label, c.detail));
+            }
+        }
+    }
+    (out, ok)
+}
+
+/// MCP `run` with a real boot: shells out to this same binary with `--exec`,
+/// captures stdout+stderr, and enforces the configured wall-clock timeout by
+/// killing the child (the child's own SIGTERM handler runs the CleanupGuard,
+/// so the sandbox is burned and nothing is orphaned — plus `burnbox gc` is the
+/// backstop). Returns the combined output and the child's exit code.
+pub fn run_exec_with_timeout_capture(
+    args: &RunArgs,
+    timeout_secs: u64,
+) -> Result<(String, i32), String> {
+    use std::io::Read;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let target = resolve_target(args.target.as_deref())?;
+    let mut argv: Vec<String> = vec![
+        "run".into(),
+        target.display().to_string(),
+        "--net".into(),
+        args.net.unwrap_or(NetMode::Allowlist).to_string(),
+    ];
+    if let Some(t) = args.tier {
+        argv.push("--tier".into());
+        argv.push(t.to_string());
+    }
+    if let Some(p) = args.profile {
+        argv.push("--profile".into());
+        argv.push(p.to_string());
+    }
+    for d in &args.allow {
+        argv.push("--allow".into());
+        argv.push(d.clone());
+    }
+    for d in &args.allow_upload {
+        argv.push("--allow-upload".into());
+        argv.push(d.clone());
+    }
+    if args.gpu {
+        argv.push("--gpu".into());
+    }
+    if let Some(c) = args.clipboard {
+        argv.push("--clipboard".into());
+        argv.push(if c { "on".into() } else { "off".into() });
+    }
+    if let Some(m) = &args.max_mem {
+        argv.push("--max-mem".into());
+        argv.push(m.clone());
+    }
+    if let Some(c) = args.max_cpus {
+        argv.push("--max-cpus".into());
+        argv.push(c.to_string());
+    }
+    if args.keep {
+        argv.push("--keep".into());
+    }
+    if args.dry_run {
+        argv.push("--dry-run".into());
+    }
+    if args.include_deps {
+        argv.push("--include-deps".into());
+    }
+    if args.fast {
+        argv.push("--fast".into());
+    }
+    for (k, v) in &args.env {
+        argv.push("--env".into());
+        argv.push(format!("{k}={v}"));
+    }
+    let exec = args
+        .exec
+        .clone()
+        .ok_or("the MCP run tool requires an exec command")?;
+    argv.push("--exec".into());
+    argv.push(exec);
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&argv)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn burnbox run: {e}"))?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout.as_mut() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr.as_mut() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    // SIGTERM lets the child's signal handler run the
+                    // CleanupGuard (burn the sandbox); SIGKILL is the fallback.
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &child.id().to_string()])
+                        .status();
+                    let grace = Instant::now() + Duration::from_secs(10);
+                    let mut exited = false;
+                    while Instant::now() < grace {
+                        if matches!(child.try_wait(), Ok(Some(_))) {
+                            exited = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    if !exited {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("wait for burnbox run: {e}")),
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    let mut combined = String::new();
+    combined.push_str(&String::from_utf8_lossy(&stdout));
+    let err_text = String::from_utf8_lossy(&stderr);
+    if !err_text.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&err_text);
+    }
+    if timed_out {
+        return Err(format!(
+            "timed out after {timeout_secs}s — the sandbox was signalled and burned"
+        ));
+    }
+    let code = status.and_then(|s| s.code()).unwrap_or(1);
+    Ok((combined, code))
 }
 
 /// Environment a sandboxed tool reads to send HTTP(S) through the capability

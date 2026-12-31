@@ -16,6 +16,8 @@ pub enum Command {
     Undo(Option<String>),
     Burn(BurnArgs),
     Gc,
+    Mcp(McpArgs),
+    McpHelp,
     Help,
 }
 
@@ -81,6 +83,15 @@ pub struct PullArgs {
     pub run_id: Option<String>,
     pub subpath: Option<String>,
     pub force: bool,
+    /// Preview only: list what would be pulled, write nothing.
+    pub dry_run: bool,
+}
+
+/// `burnbox mcp`: the stdio Model Context Protocol server for coding agents.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct McpArgs {
+    pub max_sandboxes: Option<usize>,
+    pub exec_timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -105,11 +116,15 @@ USAGE:
     burnbox ls                          List active/kept sandboxes and disk usage
     burnbox ports [RUN_ID]              Live forwarded localhost URLs
     burnbox diff [RUN_ID]               Unified diff of changes made inside the sandbox
-    burnbox pull [RUN_ID] [SUBPATH] [--force]
-                                        Copy reviewed changes back (with lossless backup)
+    burnbox pull [RUN_ID] [SUBPATH] [--force] [--dry-run]
+                                        Copy reviewed changes back (with lossless backup);
+                                        --dry-run previews without touching the host
     burnbox undo [RUN_ID]               Lossless rollback of the last `pull`
     burnbox burn [RUN_ID | --all]       Stop and delete ephemeral sandboxes (keeps base images)
     burnbox gc                          Reap orphaned/crashed sandboxes
+    burnbox mcp [--max-sandboxes N] [--exec-timeout SECS]
+                                        MCP server (JSON-RPC 2.0 over stdio) exposing
+                                        audit, run, diff, pull, ports, ls, burn to agents
     burnbox help | --help | --version
 
 RUN OPTIONS:
@@ -133,6 +148,12 @@ RUN OPTIONS:
     --include-deps                      Include node_modules/target/.venv in the sync
     --expose-lan                        Bind port proxies on 0.0.0.0 (default: 127.0.0.1 only)
     --fast                              Prefer Tier 1 lite for a single script
+
+MCP SERVER (`burnbox mcp`) — JSON-RPC 2.0 over stdio, newline-delimited:
+    tools: audit, run, diff, pull, ports, ls, burn
+    --max-sandboxes N                   Concurrent live sandbox cap (default 2, min 1)
+    --exec-timeout SECS                 Wall-clock timeout for `run` (default 120, max 600)
+    See `burnbox mcp --help` for the tool list, guardrails and client config.
 ";
 
 fn needs_value(flag: &str, args: &[String], i: &mut usize) -> Result<String, String> {
@@ -182,6 +203,13 @@ pub fn parse(argv: &[String]) -> Result<Command, String> {
         "undo" => Ok(Command::Undo(rest.first().cloned())),
         "burn" => parse_burn(rest).map(Command::Burn),
         "gc" | "reap" => Ok(Command::Gc),
+        "mcp" => {
+            if rest.iter().any(|a| a == "--help" || a == "-h") {
+                Ok(Command::McpHelp)
+            } else {
+                parse_mcp(rest).map(Command::Mcp)
+            }
+        }
         other => Err(format!(
             "unknown command '{other}'. Run `burnbox --help` for usage."
         )),
@@ -244,6 +272,14 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--expose-lan" => out.expose_lan = true,
             "--fast" => out.fast = true,
             "--no-fast" => out.fast = false,
+            "--danger-mount-rw" | "--mount-rw" => {
+                return Err(
+                    "--danger-mount-rw is refused: Burnbox never mounts host directories — \
+                     files cross one-way as a sanitized tar stream. Run `burnbox --help` for the \
+                     supported options."
+                        .into(),
+                );
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown run option '{other}'"));
             }
@@ -372,6 +408,7 @@ fn parse_pull(args: &[String]) -> Result<PullArgs, String> {
     for arg in args {
         match arg.as_str() {
             "--force" | "-f" => out.force = true,
+            "--dry-run" | "--preview" => out.dry_run = true,
             other if other.starts_with('-') => return Err(format!("unknown pull option '{other}'")),
             other => positionals.push(other.to_string()),
         }
@@ -398,6 +435,81 @@ fn parse_burn(args: &[String]) -> Result<BurnArgs, String> {
                 out.run_id = Some(other.to_string());
             }
         }
+    }
+    Ok(out)
+}
+
+pub const MCP_HELP_TEXT: &str = "\
+burnbox mcp — Model Context Protocol server (JSON-RPC 2.0 over stdio, newline-delimited)
+
+USAGE:
+    burnbox mcp [--max-sandboxes N] [--exec-timeout SECS]
+
+TOOLS (tools/list):
+    audit   pre-flight PASS/WARN/FAIL receipt + structured verdict; never boots
+    run     boot a sandbox, sync the sanitized target, run `exec` inside it
+    diff    unified diff of changes inside the sandbox
+    pull    copy reviewed changes back — preview only unless dry_run:false
+    ports   forwarded http://localhost:... URLs
+    ls      list sandboxes (id, status, tier, pid, liveness, target)
+    burn    stop + delete a sandbox (base images are never touched)
+
+OPTIONS:
+    --max-sandboxes N      Concurrent live sandbox cap (default 2; minimum 1)
+    --exec-timeout SECS    Wall-clock timeout for the `run` tool (default 120; max 600)
+
+GUARDRAILS (enforced server-side, refused with a machine-readable code):
+    - no host directory is ever mounted (danger_mount_rw is refused)
+    - no LAN exposure (expose_lan is refused; port proxies bind 127.0.0.1 only)
+    - the concurrent sandbox cap above (counts every live sandbox on this host,
+      whether it was started by the server or by the CLI)
+    - `pull` writes nothing unless the caller passes dry_run:false (the baseline
+      conflict check and a lossless backup still apply when it does)
+    - sandboxes the server created are burned on stdin EOF and on SIGINT/SIGTERM
+
+CONFIG: add the server to your agent, e.g. .mcp.json:
+    {\"mcpServers\":{\"burnbox\":{\"command\":\"burnbox\",\"args\":[\"mcp\"]}}}
+";
+fn parse_mcp(args: &[String]) -> Result<McpArgs, String> {
+    let mut out = McpArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (arg, None),
+        };
+        let mut take = |flag: &str| -> Result<String, String> {
+            if let Some(v) = inline_value.clone() {
+                Ok(v)
+            } else {
+                needs_value(flag, args, &mut i)
+            }
+        };
+        match flag {
+            "--max-sandboxes" => {
+                let v = take("--max-sandboxes")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --max-sandboxes '{v}'"))?;
+                if n == 0 {
+                    return Err("--max-sandboxes must be at least 1".into());
+                }
+                out.max_sandboxes = Some(n);
+            }
+            "--exec-timeout" => {
+                let v = take("--exec-timeout")?;
+                let n: u64 = v
+                    .parse()
+                    .map_err(|_| format!("invalid --exec-timeout '{v}' (seconds)"))?;
+                if n == 0 {
+                    return Err("--exec-timeout must be at least 1 second".into());
+                }
+                out.exec_timeout_secs = Some(n);
+            }
+            other => return Err(format!("unknown mcp option '{other}'")),
+        }
+        i += 1;
     }
     Ok(out)
 }
@@ -464,6 +576,58 @@ mod tests {
         assert!(s.confirm);
         assert!(parse(&v(&["setup", "--tier", "windows"])).is_err());
         assert!(parse(&v(&["setup", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn parses_mcp_subcommand_and_flags() {
+        let Command::Mcp(m) = parse(&v(&["mcp"])).unwrap() else {
+            panic!("expected mcp command");
+        };
+        assert_eq!(m.max_sandboxes, None);
+        assert_eq!(m.exec_timeout_secs, None);
+        let Command::Mcp(m) = parse(&v(&["mcp", "--max-sandboxes", "3", "--exec-timeout", "45"])).unwrap() else {
+            panic!("expected mcp command");
+        };
+        assert_eq!(m.max_sandboxes, Some(3));
+        assert_eq!(m.exec_timeout_secs, Some(45));
+        let Command::Mcp(m) = parse(&v(&["mcp", "--max-sandboxes=1"])).unwrap() else {
+            panic!("expected mcp command");
+        };
+        assert_eq!(m.max_sandboxes, Some(1));
+        assert!(parse(&v(&["mcp", "--max-sandboxes", "0"])).is_err());
+        assert!(parse(&v(&["mcp", "--exec-timeout", "0"])).is_err());
+        assert!(parse(&v(&["mcp", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn danger_mount_rw_and_expose_lan_are_refused_by_the_cli_parser() {
+        // --danger-mount-rw is not an option at all: it is refused by name so
+        // nobody can mistake the error for a typo.
+        let err = parse(&v(&["run", ".", "--danger-mount-rw"])).unwrap_err();
+        assert!(err.contains("--danger-mount-rw is refused"), "{err}");
+        assert!(err.contains("never mounts host directories"), "{err}");
+        let err = parse(&v(&["run", ".", "--mount-rw"])).unwrap_err();
+        assert!(err.contains("refused"), "{err}");
+        // --expose-lan is a real (documented) flag for the CLI, and MCP mode
+        // never sets it — the MCP guardrail refuses the JSON argument.
+        let Command::Run(r) = parse(&v(&["run", ".", "--expose-lan"])).unwrap() else {
+            panic!()
+        };
+        assert!(r.expose_lan);
+    }
+
+    #[test]
+    fn pull_accepts_dry_run_preview() {
+        let Command::Pull(p) = parse(&v(&["pull", "bb-1", "--dry-run"])).unwrap() else {
+            panic!()
+        };
+        assert!(p.dry_run);
+        assert!(!p.force);
+        let Command::Pull(p) = parse(&v(&["pull", "bb-1", "dist", "--force"])).unwrap() else {
+            panic!()
+        };
+        assert!(!p.dry_run);
+        assert!(p.force);
     }
 
     #[test]

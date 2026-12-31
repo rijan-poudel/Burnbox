@@ -38,6 +38,7 @@ burnbox/
 │       ├── setup.rs            # `burnbox setup`: the one explicit brew/sudo/tart-clone path
 │       ├── state.rs            # PID-locked manifests + orphan reaper
 │       ├── doctor.rs           # environment diagnostics
+│       ├── mcp.rs              # `burnbox mcp`: JSON-RPC 2.0 over stdio (7 tools, guardrails)
 │       ├── ui.rs               # colored receipt, port lines, NO_COLOR-aware
 │       └── workdirs.rs         # mirror/baseline helpers
 ├── docs/
@@ -156,6 +157,13 @@ fails closed with the exact SUID fix, absent names
 - Non-`--keep` runs stop + destroy the sandbox and remove the manifest + workdir.
 - `burnbox gc` reaps manifests whose PID is dead and removes stale run dirs, **never**
   touching base images.
+- `burnbox mcp` reuses the same manifest/signal/CleanupGuard machinery: the
+  server records every sandbox it creates and burns it on stdin EOF and on
+  SIGINT/SIGTERM, and its `run` tool shells out to `burnbox run --exec` so the
+  child's own signal handler burns a timed-out run.
+- The guest command channel in Phase 1 is the Tart CLI: `tart exec` runs commands
+  and `tart run` owns the VM. There is no SSH server or SSH key in the guest;
+  the Tier 2/3 VM images ship a guest agent that `tart exec` talks to.
 
 ## 7. Phase 2/3 roadmap (not in this build)
 
@@ -164,4 +172,11 @@ fails closed with the exact SUID fix, absent names
 - A minimal static `burnbox-init` (musl) speaking RPC over `virtio-vsock` (à la `vminitd`).
 - Copy-on-write delta checkpoints + instant `fork` (`DeltaBox` `DeltaFS`/`DeltaCR`).
 - Native Linux KVM backend and unprivileged `bwrap` Tier 2.
-- MCP server (`burnbox mcp`) exposing sandbox tools to coding agents.
+
+Shipped since the Phase 1 tag:
+
+- MCP server (`burnbox mcp`, `crates/burnbox-cli/src/mcp.rs`) — JSON-RPC 2.0
+  over stdio exposing `audit`, `run`, `diff`, `pull`, `ports`, `ls`, `burn`
+  to coding agents, with MCP-only guardrails (no host mounts, no LAN exposure,
+  a concurrent-sandbox cap, an exec timeout, preview-only `pull`, burn on
+  EOF/SIGTERM).
