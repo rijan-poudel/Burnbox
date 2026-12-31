@@ -45,7 +45,8 @@ impl Tier {
 
 impl fmt::Display for Tier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        // `pad` so width/alignment flags (`{:<8}`) work; `write_str` ignores them.
+        f.pad(self.as_str())
     }
 }
 
@@ -99,7 +100,7 @@ impl Profile {
 
 impl fmt::Display for Profile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.pad(self.as_str())
     }
 }
 
@@ -150,7 +151,7 @@ impl NetMode {
 
 impl fmt::Display for NetMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.pad(self.as_str())
     }
 }
 
@@ -355,7 +356,7 @@ pub enum RunStatus {
 
 impl fmt::Display for RunStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+        f.pad(match self {
             RunStatus::Running => "running",
             RunStatus::Kept => "kept",
             RunStatus::Burned => "burned",
@@ -531,7 +532,9 @@ pub enum WarmStatus {
 
 impl fmt::Display for WarmStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
+        // `pad` (not `write_str`) so width/alignment flags like `{:<8}` work —
+        // `write_str` ignores them and misaligned the `burnbox ls` table.
+        f.pad(match self {
             WarmStatus::Booting => "booting",
             WarmStatus::Ready => "ready",
             WarmStatus::Claimed => "claimed",
@@ -683,6 +686,19 @@ mod tests {
         assert_eq!("none".parse::<NetMode>().unwrap(), NetMode::None);
         assert!("auto".parse::<Tier>().is_err());
         assert!("bogus".parse::<Profile>().is_err());
+    }
+
+    #[test]
+    fn display_honors_width_and_alignment_flags() {
+        // Regression: `write_str` in a Display impl ignores `{:<8}` and
+        // silently misaligned the `burnbox ls` tables.
+        assert_eq!(format!("{:<8}|", WarmStatus::Ready), "ready   |");
+        assert_eq!(format!("{:<8}|", RunStatus::Running), "running |");
+        assert_eq!(format!("{:<8}|", Tier::Linux), "linux   |");
+        assert_eq!(format!("{:<8}|", NetMode::Allowlist), "allowlist|");
+        assert_eq!(format!("{:<10}|", Profile::Interview), "interview |");
+        assert_eq!(format!("{:>8}|", Tier::Lite), "    lite|");
+        assert_eq!(format!("{:^7}|", RunStatus::Kept), " kept  |");
     }
 
     #[test]
