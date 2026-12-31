@@ -61,7 +61,7 @@ fn cmd_init(args: &cli::InitArgs) -> i32 {
 
     if want_linux {
         println!(
-            "  {} base image: {}  (~150 MB–1.5 GB, tiny Linux microVM)",
+            "  {} base image: {}  (Ubuntu cloud image: ~3 GB download, ~5 GB on disk)",
             ui::bold("Tier 2 Linux"),
             config.images.linux_base
         );
