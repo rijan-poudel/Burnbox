@@ -6,30 +6,31 @@ Pure Rust, zero external crates, never escalates privileges — runs on macOS Ap
 
 ### Try it in one command
 
-From inside a checkout of this repository (comments omitted so every line pastes cleanly into zsh or bash):
+Install the prebuilt binary — no Rust toolchain, no Docker. Works on macOS
+Apple Silicon, Linux x86_64 and Linux arm64:
 
 ```sh
-docker build -t burnbox . && docker run --rm -v "$PWD:/work:ro" burnbox audit /work
+curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/install.sh | sh
 ```
 
-No Docker? Build and run the binary directly (Rust 1.88+):
+Or with Homebrew on macOS Apple Silicon:
 
 ```sh
-cargo build --release -p burnbox-cli --bin burnbox && ./target/release/burnbox audit tests/fixtures/dirty-repo
+brew install rijan-poudel/tap/burnbox
 ```
 
-Install `burnbox` onto your `PATH` (from a checkout; never escalates privileges, never installs packages):
+Prepare the host for the Tier 2/3 Linux microVM (Tart + Softnet + base image —
+the one explicit command that may run Homebrew and `sudo`):
 
 ```sh
-sh install.sh
+burnbox setup --yes
 ```
 
-Then, from inside the checkout, with the bundled sample app:
+Then run a real sandbox on the bundled sample app, from inside a checkout of
+this repository:
 
 ```sh
 burnbox run examples/hello-web --open
-burnbox run tests/fixtures/dirty-repo --dry-run
-burnbox audit tests/fixtures/dirty-repo
 ```
 
 For a project of your own, `cd` into that project first and point Burnbox at
@@ -41,19 +42,38 @@ burnbox run . --open
 burnbox run . --profile agent --exec "rm -rf /"
 ```
 
+To inspect a repo without booting anything (the PASS/WARN/FAIL security receipt
+on the synthetic fixture in this checkout):
+
+```sh
+burnbox audit tests/fixtures/dirty-repo
+burnbox run tests/fixtures/dirty-repo --dry-run
+```
+
 (One command per line, no trailing `#` comments — interactive zsh treats `#` as
 an argument unless `setopt interactive_comments` is on, so comments inside a
 pasted block become arguments to the command.)
 
-Tier 2/3 (the Linux VM behind `--open` / `--cmd`) needs Tart, **Softnet** plus
-its root setup, and a base image. All of it is one command:
+The installer downloads the release archive for your platform, verifies its
+SHA-256 against the release's `SHA256SUMS`, and installs to
+`~/.local/bin/burnbox` (or `/usr/local/bin` when that is writable). It never
+runs `sudo` and never installs packages. `burnbox setup` prints its plan first
+and only executes when you pass `--yes`; `burnbox doctor` shows what is still
+missing. On Linux, `burnbox setup --yes` never runs Homebrew or `sudo` — Tier
+2/3 is macOS-only in Phase 1, so it just checks that Tier 1's `bwrap` is present
+and tells you what to install if it is not.
+
+No installer wanted? Build and run from a checkout (Rust 1.88+):
 
 ```sh
-burnbox setup --yes
+cargo build --release -p burnbox-cli --bin burnbox && ./target/release/burnbox audit tests/fixtures/dirty-repo
 ```
 
-It prints the plan first and only executes when you pass `--yes`. `burnbox
-doctor` shows what is still missing.
+Or stay in Docker:
+
+```sh
+docker build -t burnbox . && docker run --rm -v "$PWD:/work:ro" burnbox audit /work
+```
 
 ---
 
@@ -134,43 +154,124 @@ runs `sudo`.
 
 ## Install
 
-From a checkout of this repository (no network needed — builds in place and installs to `~/.local/bin`):
+Prebuilt binaries for macOS Apple Silicon (arm64), Linux x86_64 and Linux arm64.
+No Rust toolchain is needed; the downloads are verified against the release's
+`SHA256SUMS` before anything is installed.
+
+One command — detects the platform, verifies the SHA-256, installs to
+`~/.local/bin/burnbox`, and prints a PATH note if that directory is not on your
+`PATH` yet:
+
+```sh
+curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/install.sh | sh
+```
+
+Same installer with an explicit version pin or a custom prefix:
+
+```sh
+curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/install.sh | BURNBOX_VERSION=0.1.0 sh
+curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/install.sh | BURNBOX_PREFIX="$HOME/bin" sh
+```
+
+`install.sh` lives in the repository root *and* is attached to every release, so
+the URL above always serves the copy that matches the release it installs.
+
+### Homebrew (macOS Apple Silicon)
+
+```sh
+brew install rijan-poudel/tap/burnbox
+```
+
+The formula lives in this repo at [packaging/homebrew/burnbox.rb](packaging/homebrew/burnbox.rb)
+and is served from a separate tap repository, `rijan-poudel/homebrew-tap`, which
+must exist and be **public** for `brew install` to work — so the GitHub repo has
+to be public first. The formula's `caveats` point at the same `burnbox setup
+--yes` command as below.
+
+To publish or refresh the tap after a release:
+
+```sh
+sh scripts/update_formula.sh 0.1.0
+mkdir -p ../homebrew-tap/Formula
+cp packaging/homebrew/burnbox.rb ../homebrew-tap/Formula/burnbox.rb
+cd ../homebrew-tap && git init && git add -A && git commit -m "burnbox 0.1.0"
+gh repo create rijan-poudel/homebrew-tap --public --source=. --push
+```
+
+`scripts/update_formula.sh` reads the digest for `burnbox-darwin-arm64.tar.gz`
+straight out of the release's `SHA256SUMS` and writes it (and the version) into
+the formula.
+
+### Manual download
+
+Every release publishes `burnbox-darwin-arm64.tar.gz`,
+`burnbox-linux-x86_64.tar.gz`, `burnbox-linux-arm64.tar.gz` and `SHA256SUMS`.
+Each archive has one top-level directory `burnbox-<platform>/` holding the
+`burnbox` binary, `LICENSE`, `README.md` and the bundled sample app
+`examples/hello-web/index.html`:
+
+```sh
+curl -fsSLO https://github.com/rijan-poudel/Burnbox/releases/latest/download/burnbox-linux-x86_64.tar.gz
+curl -fsSLO https://github.com/rijan-poudel/Burnbox/releases/latest/download/SHA256SUMS
+grep burnbox-linux-x86_64.tar.gz SHA256SUMS | sha256sum -c -
+tar -xzf burnbox-linux-x86_64.tar.gz
+install -m 755 burnbox-linux-x86_64/burnbox "$HOME/.local/bin/burnbox"
+```
+
+`grep <asset> SHA256SUMS | sha256sum -c -` verifies only the file you downloaded
+(the whole `SHA256SUMS` also lists the other two platforms, which would just be
+reported as missing). On macOS use `shasum -a 256 -c -` in place of `sha256sum
+-c -`, and swap `burnbox-linux-x86_64.tar.gz` for `burnbox-darwin-arm64.tar.gz`
+or `burnbox-linux-arm64.tar.gz`.
+
+### After installing: prepare the host for Tier 2/3
+
+Tier 2/3 boots a real Linux microVM and needs Tart, Softnet (with its SUID bit)
+and a ~3 GB base image. One explicit command does all of it:
+
+```sh
+burnbox setup --yes
+```
+
+It prints the plan first; without `--yes` it changes nothing. Check with
+`burnbox doctor` afterwards.
+
+### Build from source (any platform, including Intel Macs)
+
+Requires Rust 1.88+ (`curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh`)
+and is fully offline — zero external crates.
+
+From inside a checkout of this repository:
 
 ```sh
 sh install.sh
 ```
 
-Custom install dir or a different source repo:
+`sh install.sh` tries the prebuilt download first and falls back to
+`cargo build --release` when the download is impossible. To force a source
+build from the checkout, or to clone and build from anywhere (once the repo is
+public), or to pick a different install directory:
 
 ```sh
-BURNBOX_PREFIX=/usr/local/bin sh install.sh
-BURNBOX_REPO=https://github.com/you/Burnbox sh install.sh
+sh install.sh --from-source
+curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/install.sh | sh -s -- --from-source
+curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/install.sh | BURNBOX_PREFIX="$HOME/bin" sh
+sh install.sh --setup
 ```
 
-Once the GitHub repository is **public**, this one-liner also works from anywhere:
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/rijan-poudel/Burnbox/main/install.sh | sh
-```
-
-While the repository is private, `raw.githubusercontent.com` returns 404 (it does
-not serve private repos). Use one of these instead:
+While the repository is private, `raw.githubusercontent.com` returns 404 (it
+does not serve private repos), so the `releases/latest/download/...` URLs above
+only work once it is public. Use one of these instead in the meantime:
 
 ```sh
 gh repo clone rijan-poudel/Burnbox && cd Burnbox && sh install.sh
 gh api repos/rijan-poudel/Burnbox/contents/install.sh -H "Accept: application/vnd.github.raw" | sh
 ```
 
-The installer is honest by design: by default it **never runs `sudo`** and
-**never silently installs packages**. If `cargo` or `git` is missing it stops and
-tells you what to install. Requires Rust 1.88+.
-
-To install *and* prepare the host for Tier 2/3 in one command (Tart + Softnet
-via Homebrew, Softnet's SUID bit via `sudo`, the base image):
-
-```sh
-sh install.sh --setup
-```
+The installer is honest by design: it **never runs `sudo`** and **never silently
+installs packages**. `install.sh --setup` (or `burnbox setup --yes`) is the one
+explicit command that may run Homebrew, `sudo` (Softnet's SUID bit) and
+`tart clone`.
 
 ---
 
@@ -270,7 +371,7 @@ burnbox gc                              Reap orphaned/crashed sandboxes
 - **Nested virtualization on Apple Silicon.** `Virtualization.framework` supports nested hardware virtualization only for **Linux ARM64 guests on M4+** — never for macOS guests (`HV_UNSUPPORTED`). That is why Android/KVM workloads route to Tier 2 (`linux`), never Tier 3. See [docs/ANDROID.md](docs/ANDROID.md).
 - **GPU.** `--gpu` requests `virtio-gpu` + Venus/MoltenVK acceleration (Phase 2 embedded backend). With the Phase 1 Tart backend it is a request that must be verified against the base image; Burnbox says so in the receipt instead of pretending.
 - **Tier 1 is process-level.** `lite` shares the host kernel. It is a fast lane for a single script with `--net none`, not a substitute for a separate-kernel VM on untrusted binaries.
-- **Linux hosts, Phase 1.** Tier 1 (`bwrap --unshare-net`, offline) works today. Tier 2/3 via Tart is macOS-only in Phase 1; a native Linux KVM backend is Phase 2.
+- **Linux hosts, Phase 1.** Tier 1 (`bwrap --unshare-net`, offline) works today. Tier 2/3 via Tart is macOS-only in Phase 1; a native Linux KVM backend is Phase 2. Prebuilt binaries cover macOS Apple Silicon (arm64), Linux x86_64 and Linux arm64; Intel Macs and other Linux arches build from source (`sh install.sh --from-source`).
 - **Docker.** The container gives you the CLI, audit receipt, sanitizer, and `--dry-run` plan anywhere. Real VM boot (Tart) needs macOS on the host, so inside a Linux container the receipt correctly shows `[FAIL] Backend` and refuses to boot — or use the deterministic mock backend (`BURNBOX_USE_MOCK=1`) to explore the lifecycle.
 - **Disk reality.** The default Linux base is a real Ubuntu cloud image — roughly 3 GB compressed to download, ~5 GB on disk once cloned. It is pulled **only** by `burnbox init`, never by `burnbox run`. The ~20 GB macOS desktop base is downloaded **only** when you run `burnbox init --tier macos`.
 
