@@ -1,0 +1,271 @@
+name: Release
+
+# Cut a release by pushing a version tag:
+#   git tag v0.1.0 && git push origin v0.1.0
+# ...or run this workflow by hand from the Actions tab (workflow_dispatch).
+#
+# Every build job compiles the real release binary for its platform, packs
+# `burnbox-<target>.tar.gz` and records its SHA-256 in a sidecar file. The
+# publish job verifies every archive against those checksums, writes
+# SHA256SUMS, and attaches the archives, SHA256SUMS and install.sh to the
+# GitHub Release. install.sh and the Homebrew formula download exactly these
+# files. `cargo test --workspace` runs once (linux-x86_64 job) before anything
+# is published.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build assets for, e.g. v0.1.0 (defaults to the pushed ref)'
+        required: false
+        type: string
+      draft:
+        description: 'Create the release as a draft'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+# A tag push and a workflow_dispatch for the same tag must not race on the
+# same release object.
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+jobs:
+  build:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: darwin-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      # rustup is preinstalled on every GitHub-hosted runner (macOS and both
+      # Linux images), so no third-party toolchain action is needed. The
+      # workspace has zero external crates; nothing is fetched from crates.io.
+      - name: Install stable Rust
+        run: |
+          set -eu
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      # The full workspace test suite runs exactly once per release, on the
+      # native x86_64 Linux runner; the publish job `needs` this job.
+      - name: cargo test --workspace
+        if: matrix.name == 'linux-x86_64'
+        shell: bash
+        run: |
+          set +e
+          cargo test --workspace 2>&1 | tee test-output.txt
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            grep -nE "FAILED|panicked at|missing at|left:|right:|^---- |^failures:|test result: FAILED|error\[|stdout:|stderr:" test-output.txt \
+              | head -80 \
+              | while IFS= read -r line; do
+                  echo "::error title=test-failure::${line}"
+                done
+            exit "$status"
+          fi
+
+      - name: Build release binary
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -eu
+          cargo build --release -p burnbox-cli --bin burnbox --target "$TARGET"
+          BIN="target/$TARGET/release/burnbox"
+          test -x "$BIN"
+          ls -l "$BIN"
+          file "$BIN" || true
+          "$BIN" --version
+          BURNBOX_USE_MOCK=1 "$BIN" run tests/fixtures/dirty-repo --tier lite --net none --dry-run >/dev/null
+          echo "smoke ok: mock dry-run ran on the packaged binary"
+
+      # Stage the archive in a scratch tree and tar it with plain POSIX flags:
+      # GNU tar and BSD tar agree on `-C` + relative member names, not on
+      # transform/s substitution syntax. The archive has one top-level
+      # directory `burnbox-<name>/` with the binary, LICENSE, README and the
+      # bundled sample app.
+      - name: Package burnbox-${{ matrix.name }}.tar.gz
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          NAME: ${{ matrix.name }}
+        run: |
+          set -eu
+          BIN="target/$TARGET/release/burnbox"
+          TOP="burnbox-$NAME"
+          rm -rf "dist/stage"
+          mkdir -p "dist/stage/$TOP/examples/hello-web"
+          cp "$BIN" "dist/stage/$TOP/burnbox"
+          chmod 755 "dist/stage/$TOP/burnbox"
+          cp LICENSE README.md "dist/stage/$TOP/"
+          cp examples/hello-web/index.html "dist/stage/$TOP/examples/hello-web/"
+          tar -czf "dist/$TOP.tar.gz" -C dist/stage "$TOP"
+          echo "--- archive contents ---"
+          tar -tzf "dist/$TOP.tar.gz"
+          rm -rf dist/stage
+          ( cd dist
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$TOP.tar.gz" > "$TOP.tar.gz.sha256"
+            else
+              shasum -a 256 "$TOP.tar.gz" > "$TOP.tar.gz.sha256"
+            fi
+            cat "$TOP.tar.gz.sha256"
+          )
+
+      - name: Upload packaged asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish GitHub Release
+    needs: [build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+
+      - name: Download packaged assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Build SHA256SUMS and verify archives
+        shell: bash
+        run: |
+          set -eu
+          cd dist
+          ls -l
+          sha256sum -c ./*.sha256
+          sha256sum burnbox-*.tar.gz | LC_ALL=C sort -k2 > SHA256SUMS
+          echo "--- SHA256SUMS ---"
+          cat SHA256SUMS
+          sha256sum -c SHA256SUMS
+
+      - name: Resolve tag and prerelease flags
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          INPUT_DRAFT: ${{ github.event.inputs.draft }}
+        run: |
+          set -eu
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          case "$TAG" in
+            v*) ;;
+            *) echo "release tags must start with 'v' (got '$TAG')" >&2; exit 1 ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          VERSION="${TAG#v}"
+          # Only a hyphen suffix (v0.2.0-rc.1) is a prerelease. A plain 0.x
+          # release stays a normal release: `releases/latest/download/...`
+          # (install.sh) skips prereleases entirely.
+          case "$VERSION" in
+            *-*) echo "prerelease=true" >> "$GITHUB_OUTPUT" ;;
+            *)   echo "prerelease=false" >> "$GITHUB_OUTPUT" ;;
+          esac
+          if [ "${INPUT_DRAFT:-false}" = "true" ]; then
+            echo "draft=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "draft=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check tag matches workspace version
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -eu
+          VERSION="${TAG#v}"
+          WORKSPACE_VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          echo "tag version: $VERSION / workspace version: $WORKSPACE_VERSION"
+          case "$VERSION" in
+            "$WORKSPACE_VERSION"|"$WORKSPACE_VERSION"-*) ;;
+            *) echo "::warning title=version-mismatch::tag v$VERSION does not match workspace version $WORKSPACE_VERSION — bump [workspace.package] version in Cargo.toml" ;;
+          esac
+
+      - name: Publish release and assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Burnbox ${{ steps.meta.outputs.tag }}
+          draft: ${{ steps.meta.outputs.draft }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            dist/burnbox-*.tar.gz
+            dist/SHA256SUMS
+            install.sh
+          body: |
+            Prebuilt `burnbox` binaries — no Rust toolchain required.
+
+            ## Install
+
+            One command: detects your platform, verifies the SHA-256 and
+            installs to `~/.local/bin/burnbox`.
+
+            ```sh
+            curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/install.sh | sh
+            ```
+
+            macOS Apple Silicon via Homebrew:
+
+            ```sh
+            brew install rijan-poudel/tap/burnbox
+            ```
+
+            Then make the host ready for the Tier 2/3 Linux microVM (installs
+            Tart + Softnet, sets Softnet's SUID bit with sudo, clones the base
+            image — the one explicit command that may run brew/sudo):
+
+            ```sh
+            burnbox setup --yes
+            ```
+
+            ## Assets
+
+            | Platform | Archive | Target triple |
+            | :--- | :--- | :--- |
+            | macOS Apple Silicon | `burnbox-darwin-arm64.tar.gz` | `aarch64-apple-darwin` |
+            | Linux x86_64 | `burnbox-linux-x86_64.tar.gz` | `x86_64-unknown-linux-gnu` |
+            | Linux arm64 | `burnbox-linux-arm64.tar.gz` | `aarch64-unknown-linux-gnu` |
+            | checksums | `SHA256SUMS` | `cd` to the download dir, then `sha256sum -c SHA256SUMS` |
+            | installer | `install.sh` | `sh -s -- --from-source` forces a source build |
+
+            Each archive holds a single top-level directory `burnbox-<platform>/`
+            containing `burnbox`, `LICENSE`, `README.md` and the bundled sample
+            app `examples/hello-web/index.html`.
