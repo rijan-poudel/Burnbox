@@ -548,18 +548,17 @@ impl CleanupGuard {
         }
         // Always stop the VM; only destroy when not kept.
         let _ = self.backend.stop(&self.handle);
-        let report_line;
-        if self.keep {
+        let report_line = if self.keep {
             if let Some(m) = &self.manifest {
                 let mut kept = m.clone();
                 kept.status = RunStatus::Kept;
                 kept.forwarded_ports = self.portmap.forwarded_ports();
                 let _ = state::save_manifest(&kept);
             }
-            report_line = format!(
+            format!(
                 "sandbox kept ({reason}). resume with: burnbox ports {id}  |  burn: burnbox burn {id}",
                 id = self.handle.id
-            );
+            )
         } else {
             let _ = self.backend.destroy(&self.handle);
             if let Some(m) = &self.manifest {
@@ -577,8 +576,8 @@ impl CleanupGuard {
                     let _ = burnbox_safety::safefs::remove_under(&root, &self.workdir);
                 }
             }
-            report_line = format!("burned sandbox {} ({reason})", self.handle.id);
-        }
+            format!("burned sandbox {} ({reason})", self.handle.id)
+        };
         let ms = started.elapsed().as_millis();
         ui::ok_line(&report_line);
         ms

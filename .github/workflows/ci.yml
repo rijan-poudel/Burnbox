@@ -48,7 +48,8 @@ jobs:
           if [ "$status" -ne 0 ]; then
             # Surface clippy diagnostics as check-run annotations: the raw job
             # log is often unavailable to API clients, annotations are not.
-            grep -nE "^error|^warning|-->|^help:|^note:" clippy-output.txt \
+            sed -e 's/\x1b\[[0-9;]*m//g' clippy-output.txt \
+              | grep -nE "^(error|warning)|^\s*-->|^help:|^note:|^\s*\|" \
               | head -120 \
               | while IFS= read -r line; do
                   echo "::error title=clippy::${line}"
