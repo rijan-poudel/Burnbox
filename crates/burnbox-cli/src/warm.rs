@@ -162,9 +162,6 @@ fn tart_output(args: &[&str]) -> Option<String> {
 
 /// True when the warm VM is running and its guest agent answers.
 ///
-/// This is the liveness signal (not the pid): a `tart run` that died, or a VM
-/// stopped by hand, fails `tart ip --resolver agent` — the same probe
-/// `TartBackend::start` uses for readiness.
 /// A warm VM is alive when the VM itself answers — not when some pid is
 /// alive. `tart run` is a detached child (it outlives the `burnbox warm`
 /// process that started it), so the only truthful liveness signal is the same
