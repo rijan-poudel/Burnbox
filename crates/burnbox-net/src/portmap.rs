@@ -139,6 +139,16 @@ impl PortMap {
             while !stop.load(Ordering::Relaxed) && !global.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((host_stream, _)) => {
+                        // The listener is non-blocking so we can poll the shutdown
+                        // flag. On macOS/BSD `accept()` inherits O_NONBLOCK onto the
+                        // accepted socket (Linux clears it), which makes every read
+                        // in a bridge fail with `WouldBlock` the moment the peer has
+                        // not written yet — the bridge then tears the connection down
+                        // mid-response. Always hand bridges a blocking stream.
+                        if let Err(e) = host_stream.set_nonblocking(false) {
+                            eprintln!("[proxy] guest :{guest_port} accept: {e}");
+                            continue;
+                        }
                         let b = Arc::clone(&bridge);
                         thread::spawn(move || {
                             if let Err(e) = b.bridge(guest_port, host_stream) {
@@ -269,5 +279,69 @@ mod tests {
         assert!(resp.ends_with("pong"));
         map.stop();
         server.join().unwrap();
+    }
+
+    /// True when `stream`'s file description has O_NONBLOCK set. Uses fcntl(2)
+    /// directly: zero external crates, and O_NONBLOCK differs per OS.
+    #[cfg(unix)]
+    fn is_nonblocking(stream: &TcpStream) -> Option<bool> {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        const F_GETFL: i32 = 3;
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const O_NONBLOCK: i32 = 0o4000;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const O_NONBLOCK: i32 = 0x0004;
+        let flags = unsafe { fcntl(stream.as_raw_fd(), F_GETFL) };
+        (flags >= 0).then_some(flags & O_NONBLOCK != 0)
+    }
+
+    /// The listener is non-blocking so its accept loop can poll shutdown; on
+    /// macOS/BSD `accept()` inherits O_NONBLOCK onto the accepted socket while
+    /// Linux clears it. Bridges must always be handed a blocking stream, or
+    /// their first read fails with WouldBlock and the response is cut off.
+    #[test]
+    fn bridges_receive_blocking_streams_even_though_the_listener_is_nonblocking() {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel::<&'static str>();
+        let probe = move |_guest_port: u16, host_stream: TcpStream| -> Result<(), String> {
+            #[cfg(unix)]
+            if is_nonblocking(&host_stream) == Some(true) {
+                let _ = tx.send("nonblocking");
+                return Ok(());
+            }
+            let mut read = host_stream.try_clone().map_err(|e| e.to_string())?;
+            let mut buf = [0u8; 8];
+            // A non-blocking stream returns WouldBlock immediately here — the
+            // macOS bug that truncated every bridged response.
+            let outcome = match read.read(&mut buf) {
+                Ok(n) => {
+                    let mut w = host_stream;
+                    let _ = w.write_all(&buf[..n]);
+                    if n > 0 { "blocked-until-data" } else { "eof" }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => "wouldblock",
+                Err(_) => "error",
+            };
+            let _ = tx.send(outcome);
+            Ok(())
+        };
+        let map = PortMap::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let f = map.forward(1, None, Arc::new(probe)).unwrap();
+        let mut client = TcpStream::connect(f.host_addr).unwrap();
+        // Delay the write so a non-blocking bridge races ahead of the request.
+        thread::sleep(Duration::from_millis(50));
+        client.write_all(b"ping").unwrap();
+        let mut resp = [0u8; 4];
+        client.read_exact(&mut resp).unwrap();
+        assert_eq!(&resp, b"ping");
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            "blocked-until-data",
+            "bridge read returned early — accepted socket inherited O_NONBLOCK"
+        );
+        map.stop();
     }
 }

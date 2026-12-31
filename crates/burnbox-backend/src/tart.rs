@@ -16,9 +16,16 @@ use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// How long a bridged connection may sit with the host side closed and the
+/// guest side silent before the exec stream is torn down. Long enough for a
+/// slow response to finish, short enough that closed browser tabs do not pile
+/// up `tart exec` children on a keep-alive dev server.
+const BRIDGE_DRAIN_GRACE: Duration = Duration::from_secs(10);
 
 pub fn is_protected_base(name: &str, config: &Config) -> bool {
     let protected = [config.images.linux_base.as_str(), config.images.macos_base.as_str()];
@@ -99,6 +106,37 @@ fn tart_exec_args(vm: &str, argv: &[&str], interactive: bool) -> Vec<String> {
 /// `tart exec` argv running `script` under `/bin/sh -c`.
 fn tart_exec_sh(vm: &str, script: &str, interactive: bool) -> Vec<String> {
     tart_exec_args(vm, &["/bin/sh", "-c", script], interactive)
+}
+
+/// Shell script (run by `tart exec -i`) that relays one host connection to
+/// `127.0.0.1:<port>` inside the guest.
+///
+/// Two independent pumps share the one socket: the writer (`cat >&3`) forwards
+/// host stdin to the guest connection and the reader (`cat <&3`) forwards guest
+/// bytes back to stdout. The writer is started in the background with stdin
+/// explicitly attached to fd 0 (`<&0` — bash redirects a background job's
+/// stdin to /dev/null otherwise) and the reader runs in the foreground.
+///
+/// The reader is never killed early. The previous script ran the reader in the
+/// background and ended with `kill $r` as soon as the writer saw EOF on host
+/// stdin. `tart exec` signals stdin EOF with an empty chunk and the guest
+/// agent then closes the command's stdin, so whenever the host's write side
+/// finished before the response arrived (a browser that sends `GET /` and waits
+/// is exactly that), the reader was killed and fd 3 closed while the guest
+/// server was still writing the response — every request ended in the guest's
+/// `BrokenPipeError` and the browser got an empty reply. Letting the reader own
+/// the exit means the guest connection stays open until the server closes it.
+///
+/// `nc` is not guaranteed on minimal cloud images, and `/bin/sh` is dash on
+/// Ubuntu (which has no `/dev/tcp`), so prefer bash's `/dev/tcp` and fall back.
+fn guest_bridge_script(guest_port: u16) -> String {
+    let bash_script = format!(
+        "exec 3<>/dev/tcp/127.0.0.1/{guest_port} || exit 1; \
+         cat >&3 <&0 & r=$!; cat <&3; kill $r 2>/dev/null; exit 0"
+    );
+    format!(
+        "if [ -x /bin/bash ]; then exec /bin/bash -c '{bash_script}'; fi; exec nc 127.0.0.1 {guest_port}"
+    )
 }
 
 /// Shell snippet that picks the guest workspace root and exports it as `$WS`.
@@ -840,7 +878,7 @@ impl HypervisorBackend for TartBackend {
     }
 
     /// Bridges a host `127.0.0.1` connection into guest `127.0.0.1:<port>` via
-    /// `tart exec ... nc`, so guest apps binding loopback work without a LAN IP.
+    /// `tart exec`, so guest apps binding loopback work without a LAN IP.
     fn bridge_port(
         &self,
         handle: &InstanceHandle,
@@ -848,15 +886,15 @@ impl HypervisorBackend for TartBackend {
         mut host_stream: std::net::TcpStream,
     ) -> Result<(), String> {
         let vm = handle.vm_name.as_deref().ok_or("missing Tart VM name")?;
-        // `nc` is not guaranteed on minimal cloud images, and /bin/sh is dash on
-        // Ubuntu (which has no /dev/tcp). Prefer bash's /dev/tcp, fall back to nc.
+        // The socket must be blocking: the listener in `PortMap` is non-blocking
+        // for its accept loop, and macOS/BSD `accept()` inherits O_NONBLOCK onto
+        // the accepted socket (Linux clears it). A non-blocking stream makes the
+        // pumps below exit on the first `WouldBlock` and cuts the response off.
+        host_stream
+            .set_nonblocking(false)
+            .map_err(|e| format!("bridge socket: {e}"))?;
         // `-i` is required so stdin (the host side of the bridge) reaches the guest.
-        let bash_script = format!(
-            "exec 3<>/dev/tcp/127.0.0.1/{guest_port} || exit 1; cat <&3 & r=$!; cat >&3; kill $r 2>/dev/null"
-        );
-        let script = format!(
-            "if [ -x /bin/bash ]; then exec /bin/bash -c '{bash_script}'; fi; exec nc 127.0.0.1 {guest_port}"
-        );
+        let script = guest_bridge_script(guest_port);
         let args = tart_exec_sh(vm, &script, true);
         let mut child = Command::new("tart")
             .args(&args)
@@ -870,24 +908,98 @@ impl HypervisorBackend for TartBackend {
         let mut host_read = host_stream
             .try_clone()
             .map_err(|e| e.to_string())?;
+        let host_ctl = host_stream.try_clone().map_err(|e| e.to_string())?;
+        let (tx, rx) = mpsc::channel::<u8>();
+        let relayed = Arc::new(AtomicU64::new(0));
+        let tx1 = tx.clone();
         let t1 = thread::spawn(move || {
+            // host -> guest. On EOF, close the guest's stdin; the guest writer
+            // exits, which lets the shell/reader finish the response cleanly.
             let mut buf = [0u8; 32 * 1024];
-            while let Ok(n) = host_read.read(&mut buf) {
-                if n == 0 || to_guest.write_all(&buf[..n]).is_err() {
-                    break;
+            loop {
+                match host_read.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if to_guest.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
             let _ = to_guest.flush();
+            let _ = tx1.send(1);
         });
+        let tx2 = tx.clone();
+        let relayed_t2 = Arc::clone(&relayed);
         let t2 = thread::spawn(move || {
+            // guest -> host. When the guest closes, half-close the browser side
+            // so it sees a clean end of response instead of a reset.
             let mut buf = [0u8; 32 * 1024];
-            while let Ok(n) = from_guest.read(&mut buf) {
-                if n == 0 || host_stream.write_all(&buf[..n]).is_err() {
-                    break;
+            loop {
+                match from_guest.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if host_stream.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                        relayed_t2.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
             let _ = host_stream.flush();
+            let _ = host_stream.shutdown(std::net::Shutdown::Write);
+            let _ = tx2.send(2);
         });
+        drop(tx);
+
+        // Reap both pumps, but never hang on a guest that keeps a keep-alive
+        // connection open after the browser closed its tab: the guest reader
+        // only exits when the app closes the socket, so bound the wait.
+        let mut t1_done = false;
+        let mut t2_done = false;
+        let mut idle_since: Option<(Instant, u64)> = None;
+        let mut t2_done_at: Option<Instant> = None;
+        while !(t1_done && t2_done) {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(1) => t1_done = true,
+                Ok(2) => {
+                    t2_done = true;
+                    t2_done_at = Some(Instant::now());
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if t1_done && !t2_done {
+                // Host write side is closed. Keep draining while response bytes
+                // still flow; only give up once the guest has been silent.
+                let now_bytes = relayed.load(Ordering::Relaxed);
+                match idle_since {
+                    Some((since, seen)) if seen == now_bytes => {
+                        if since.elapsed() > BRIDGE_DRAIN_GRACE {
+                            break;
+                        }
+                    }
+                    _ => idle_since = Some((Instant::now(), now_bytes)),
+                }
+            } else if t2_done
+                && !t1_done
+                && t2_done_at.is_some_and(|at| at.elapsed() > BRIDGE_DRAIN_GRACE)
+            {
+                break;
+            }
+        }
+        if !(t1_done && t2_done) {
+            // One side is still wedged: tearing down the exec stream makes the
+            // guest agent kill the bridge's process group, and the shutdown
+            // unblocks whichever pump is still parked on the host socket.
+            let _ = child.kill();
+            let _ = host_ctl.shutdown(std::net::Shutdown::Both);
+        }
         let _ = t1.join();
         let _ = t2.join();
         let _ = child.wait();
@@ -1218,5 +1330,95 @@ mod tests {
         assert_eq!(read_log_tail(&p, 99), "line1 | line2 | line3");
         assert_eq!(read_log_tail(&dir.join("missing.log"), 5), "");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guest_bridge_script_keeps_reader_alive_past_host_stdin_eof() {
+        let script = guest_bridge_script(8000);
+        assert!(script.contains("/dev/tcp/127.0.0.1/8000"), "{script}");
+        assert!(script.contains("nc 127.0.0.1 8000"), "{script}");
+        // The writer takes stdin explicitly (bash would otherwise point a
+        // background job at /dev/null) and the reader owns the exit.
+        assert!(script.contains("cat >&3 <&0 &"), "{script}");
+        assert!(script.contains("cat <&3"), "{script}");
+        // The reader must run in the foreground, never backgrounded and killed
+        // when the writer sees host stdin EOF: the old script was
+        // `cat <&3 & r=$!; cat >&3; kill $r`, which closed the guest socket
+        // mid-response and made every request a BrokenPipeError.
+        assert!(
+            !script.contains("cat <&3 &"),
+            "the reader must not be a background job that gets killed: {script}"
+        );
+        assert!(
+            script.find("cat <&3").unwrap() < script.rfind("kill $r").unwrap(),
+            "the reader finishes before anything is killed: {script}"
+        );
+    }
+
+    /// Runs the real guest bridge script against a local TCP server that stalls
+    /// before replying, and closes the host's write side right after the
+    /// request — the exact shape of a browser that sends `GET /` and waits.
+    /// The response must still arrive in full; the old script returned nothing
+    /// and made the server raise BrokenPipeError.
+    #[test]
+    fn guest_bridge_delivers_response_after_host_half_close() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        let Ok(bash) = which("bash") else {
+            return; // no bash: script cannot run here (Linux/macOS CI has it)
+        };
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            thread::sleep(Duration::from_millis(200));
+            let body = "the response body that must not be truncated";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            // The old bridge closed the guest socket before this write.
+            let _ = s.write_all(resp.as_bytes());
+            body.len()
+        });
+        let script = guest_bridge_script(port);
+        let mut child = Command::new(&bash)
+            .args(["-c", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut to_guest = child.stdin.take().unwrap();
+        let mut from_guest = child.stdout.take().unwrap();
+        to_guest
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        to_guest.flush().unwrap();
+        drop(to_guest); // host half-close: stdin EOF reaches the guest writer
+        let mut out = Vec::new();
+        from_guest.read_to_end(&mut out).unwrap();
+        let _ = child.wait();
+        let expected = server.join().unwrap();
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.contains("the response body that must not be truncated"),
+            "response was truncated after host half-close: {text:?}"
+        );
+        assert!(text.starts_with("HTTP/1.1 200 OK"), "{text}");
+        assert!(
+            text.ends_with(&"the response body that must not be truncated"[..expected]),
+            "{text}"
+        );
+    }
+
+    fn which(bin: &str) -> Result<std::path::PathBuf, ()> {
+        let path = std::env::var_os("PATH").ok_or(())?;
+        std::env::split_paths(&path)
+            .map(|d| d.join(bin))
+            .find(|p| p.is_file())
+            .ok_or(())
     }
 }

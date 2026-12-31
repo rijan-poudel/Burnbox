@@ -36,9 +36,11 @@ for that assessment.
 - **`burnbox diff` / `burnbox pull` / `burnbox undo`** so you can review what the
   take-home actually did and roll it back losslessly.
 
+`cd` into the take-home repo and run these as-is — `.` is the repo:
+
 ```bash
-burnbox audit ./takehome --profile interview
-burnbox run ./takehome --profile interview
+burnbox audit . --profile interview
+burnbox run . --profile interview
 ```
 
 `audit` prints the PASS/WARN/FAIL receipt first; `run` boots strict and burns on
