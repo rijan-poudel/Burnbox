@@ -448,7 +448,9 @@ fn fetch_guest_archive(
     // Preferred real-host path: ask the guest to produce a tar of /workspace
     // (the Tart driver pipes tar over `tart exec`).
     if handle.backend == "tart" {
-        let out = backend.exec(handle, "tar cf - -C /workspace . 2>/dev/null", &[], "/")?;
+        // cwd "/workspace" makes the tart driver `cd "$WS"` (the workspace root
+        // chosen at sync time: `/workspace` or `$HOME/workspace` on macOS guests).
+        let out = backend.exec(handle, "tar cf - . 2>/dev/null", &[], "/workspace")?;
         if out.exit_code == 0 && !out.stdout.is_empty() {
             let entries = burnbox_core::util::read_tar(&out.stdout)?;
             let mut files = Vec::new();

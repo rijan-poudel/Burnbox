@@ -73,6 +73,120 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Builds the argv for `tart exec <vm> ...`.
+///
+/// Tart declares its command argument as
+/// `@Argument(parsing: .captureForPassthrough)`, and swift-argument-parser
+/// captures a `--` terminator into that array (so `tart exec vm -- /bin/sh`
+/// makes `command[0] == "--"`). The guest agent then tries to exec `--`,
+/// `cmd.Start()` fails, and it reports exit code 125 with **no stderr**.
+/// Therefore the separator must be omitted entirely.
+///
+/// Tart only forwards stdin to the guest when `-i` is passed
+/// (`Exec.swift`: `if interactive { ... standardInput ... }`); without it the
+/// guest agent ignores `StandardInput` and never creates a stdin pipe.
+fn tart_exec_args(vm: &str, argv: &[&str], interactive: bool) -> Vec<String> {
+    let mut args: Vec<String> = vec!["exec".into()];
+    if interactive {
+        args.push("-i".into());
+    }
+    args.push(vm.to_string());
+    args.extend(argv.iter().map(|a| a.to_string()));
+    args
+}
+
+/// `tart exec` argv running `script` under `/bin/sh -c`.
+fn tart_exec_sh(vm: &str, script: &str, interactive: bool) -> Vec<String> {
+    tart_exec_args(vm, &["/bin/sh", "-c", script], interactive)
+}
+
+/// Shell snippet that picks the guest workspace root and exports it as `$WS`.
+///
+/// The Tart Guest Agent runs as the image's unprivileged user (`admin`), which
+/// cannot write to `/`. On Linux guests `/workspace` is created with passwordless
+/// `sudo -n` (Cirrus images ship `admin ALL=(ALL) NOPASSWD:ALL`). On macOS guests
+/// `/` is read-only (SIP), so the root falls back to `$HOME/workspace`.
+/// The choice is recorded in `$HOME/.burnbox-workspace-root` so every later
+/// `tart exec` resolves the same directory.
+fn guest_ws_resolve() -> &'static str {
+    r#"WS=/workspace
+[ -w "$WS" ] || mkdir -p "$WS" 2>/dev/null || sudo -n mkdir -p "$WS" 2>/dev/null || true
+[ -w "$WS" ] || sudo -n chown "$(id -u):$(id -g)" "$WS" 2>/dev/null || true
+if [ ! -w "$WS" ]; then WS="$HOME/workspace"; mkdir -p "$WS" || exit 1; fi
+printf '%s\n' "$WS" > "$HOME/.burnbox-workspace-root" 2>/dev/null || true"#
+}
+
+/// Shell prefix that loads the workspace root chosen by `guest_ws_resolve`
+/// on the first successful `sync_in` (defaulting to `/workspace`).
+fn guest_ws_load() -> &'static str {
+    r#"WS=$(cat "$HOME/.burnbox-workspace-root" 2>/dev/null)
+if [ -z "$WS" ] || [ ! -d "$WS" ]; then WS=/workspace; fi"#
+}
+
+/// Normalizes a `cwd` argument from the caller into an absolute guest path.
+/// Callers pass `/workspace` (the guest workspace root); a relative path is
+/// resolved under `/workspace`.
+fn guest_cwd(cwd: &str) -> String {
+    let cwd = cwd.trim();
+    if cwd.is_empty() || cwd == "." {
+        return "/workspace".to_string();
+    }
+    if cwd == "/" {
+        return "/".to_string();
+    }
+    if let Some(rest) = cwd.strip_prefix('/') {
+        return format!("/{rest}");
+    }
+    format!("/workspace/{cwd}")
+}
+
+/// Turns a failed `tart exec` exit status into a human-readable suffix.
+///
+/// `tart exec` exits with the *guest command's* exit code and prints nothing on
+/// stdout/stderr when the guest agent could not start the process: the agent
+/// reports exit code 125 with no message (`sendStartFailure`). Mentioning that
+/// explicitly avoids the baffling `failed: ` with empty text.
+fn describe_tart_exec_failure(status: &std::process::ExitStatus, stdout: &[u8], stderr: &[u8]) -> String {
+    let err = String::from_utf8_lossy(stderr).trim().to_string();
+    let out = String::from_utf8_lossy(stdout).trim().to_string();
+    let code = status.code().unwrap_or(-1);
+    if !err.is_empty() {
+        return format!(": {err}");
+    }
+    if code == 125 {
+        return ": exit code 125 from the Tart Guest Agent — the guest could not start the command \
+                (is the Tart Guest Agent running in this image? a vanilla image has no agent)"
+            .to_string();
+    }
+    if !out.is_empty() {
+        return format!(": exit code {code} (stderr empty; stdout: {out})");
+    }
+    format!(": exit code {code} (no output)")
+}
+
+/// Waits until the Tart Guest Agent answers inside `vm`.
+///
+/// The DHCP lease (`tart ip`) can appear before the agent has finished booting,
+/// which would make the first `sync_in` hang or fail. `tart ip --resolver agent
+/// --wait N` polls the agent with its own internal deadline, so it is the safe
+/// readiness probe before any `tart exec` (a bare `tart exec` probe could block
+/// indefinitely when the agent is absent).
+fn wait_for_guest_agent(vm: &str, timeout: Duration) -> Result<(), String> {
+    let secs = timeout.as_secs().clamp(1, u16::MAX as u64).to_string();
+    match run_cmd(
+        "tart",
+        &["ip", vm, "--resolver", "agent", "--wait", &secs],
+        None,
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!(
+            "Tart Guest Agent in '{vm}' did not answer within {}s ({e}). \
+             `tart exec` requires the guest agent — non-vanilla `ghcr.io/cirruslabs/*` images ship it",
+            timeout.as_secs()
+        )),
+    }
+}
+
 /// The remote base image configured for a tier.
 fn base_image<'a>(spec: &SandboxSpec, config: &'a Config) -> &'a str {
     match spec.tier {
@@ -249,6 +363,9 @@ impl HypervisorBackend for TartBackend {
             if let Ok(ip_str) = run_cmd("tart", &["ip", vm], None) {
                 let ip_str = ip_str.lines().next().unwrap_or("").trim();
                 if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                    // The DHCP lease can appear before the guest agent is ready;
+                    // wait for the agent so `sync_in` does not race it.
+                    wait_for_guest_agent(vm, Duration::from_secs(60))?;
                     return Ok(GuestTransport {
                         kind: "tart-vm".into(),
                         endpoint: ip.to_string(),
@@ -266,28 +383,42 @@ impl HypervisorBackend for TartBackend {
 
     fn sync_in(&self, handle: &InstanceHandle, tar_bytes: &[u8]) -> Result<(), String> {
         let vm = handle.vm_name.as_deref().ok_or("missing Tart VM name")?;
-        let script = "mkdir -p /workspace && tar xf - -C /workspace";
-        let out = Command::new("tart")
-            .args(["exec", vm, "--", "/bin/sh", "-c", script])
+        let script = format!("{}; tar xf - -C \"$WS\"", guest_ws_resolve());
+        let args = tart_exec_sh(vm, &script, true);
+        let mut child = Command::new("tart")
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("tart exec '{vm}': {e}"))?;
-        let mut child = out;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(tar_bytes)
-                .map_err(|e| format!("stream sanitized tar to '{vm}': {e}"))?;
-        }
+        // Feed the tar stream from a thread so we keep draining the child's
+        // stdout/stderr concurrently: writing and waiting on the same thread
+        // could deadlock if the guest emits enough output to fill a pipe.
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| format!("no stdin pipe for tart exec '{vm}'"))?;
+        let payload = tar_bytes.to_vec();
+        let writer = thread::spawn(move || {
+            let res = stdin.write_all(&payload).and_then(|_| stdin.flush());
+            // `stdin` drops here, closing the pipe: that is the EOF `tar xf -` waits for.
+            res
+        });
         let result = child
             .wait_with_output()
             .map_err(|e| format!("wait for tar extract in '{vm}': {e}"))?;
+        let write_res = writer
+            .join()
+            .map_err(|_| format!("tar stdin writer for '{vm}' panicked"))?;
         if !result.status.success() {
             return Err(format!(
-                "tar extract in '{vm}' failed: {}",
-                String::from_utf8_lossy(&result.stderr)
+                "tar extract in '{vm}' failed{}",
+                describe_tart_exec_failure(&result.status, &result.stdout, &result.stderr)
             ));
+        }
+        if let Err(e) = write_res {
+            return Err(format!("stream sanitized tar to '{vm}': {e}"));
         }
         Ok(())
     }
@@ -301,22 +432,42 @@ impl HypervisorBackend for TartBackend {
     ) -> Result<crate::traits::ExecResult, String> {
         use crate::traits::ExecResult;
         let vm = handle.vm_name.as_deref().ok_or("missing Tart VM name")?;
-        let mut script = format!("cd {} && ", shell_quote(&format!("/workspace/{cwd}")));
+        let dir = guest_cwd(cwd);
+        let mut script = String::from(guest_ws_load());
+        script.push_str("; ");
+        if dir == "/workspace" {
+            script.push_str("cd \"$WS\" && ");
+        } else if let Some(rest) = dir.strip_prefix("/workspace/") {
+            script.push_str(&format!("cd \"$WS\" && cd {} && ", shell_quote(rest)));
+        } else {
+            script.push_str(&format!("cd {} && ", shell_quote(&dir)));
+        }
         for (k, v) in env {
             script.push_str(&format!("export {k}={} && ", shell_quote(v)));
         }
         script.push_str(&format!("exec /bin/sh -c {}", shell_quote(cmd)));
+        let args = tart_exec_sh(vm, &script, false);
         let out = Command::new("tart")
-            .args(["exec", vm, "--", "/bin/sh", "-c", &script])
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output()
             .map_err(|e| format!("tart exec '{vm}': {e}"))?;
+        let mut stderr = out.stderr;
+        let exit_code = out.status.code().unwrap_or(1);
+        // A silent exit 125 from `tart exec` means the guest agent could not
+        // start the command (see `describe_tart_exec_failure`); say so instead
+        // of handing the user an empty error.
+        if exit_code == 125 && stderr.trim_ascii().is_empty() {
+            stderr.extend_from_slice(
+                b"burnbox: tart guest agent could not start the command (exit 125, no output captured)\n",
+            );
+        }
         Ok(ExecResult {
-            exit_code: out.status.code().unwrap_or(1),
+            exit_code,
             stdout: out.stdout,
-            stderr: out.stderr,
+            stderr,
         })
     }
 
@@ -329,9 +480,18 @@ impl HypervisorBackend for TartBackend {
         mut host_stream: std::net::TcpStream,
     ) -> Result<(), String> {
         let vm = handle.vm_name.as_deref().ok_or("missing Tart VM name")?;
-        let script = format!("nc 127.0.0.1 {guest_port}");
+        // `nc` is not guaranteed on minimal cloud images, and /bin/sh is dash on
+        // Ubuntu (which has no /dev/tcp). Prefer bash's /dev/tcp, fall back to nc.
+        // `-i` is required so stdin (the host side of the bridge) reaches the guest.
+        let bash_script = format!(
+            "exec 3<>/dev/tcp/127.0.0.1/{guest_port} || exit 1; cat <&3 & r=$!; cat >&3; kill $r 2>/dev/null"
+        );
+        let script = format!(
+            "if [ -x /bin/bash ]; then exec /bin/bash -c '{bash_script}'; fi; exec nc 127.0.0.1 {guest_port}"
+        );
+        let args = tart_exec_sh(vm, &script, true);
         let mut child = Command::new("tart")
-            .args(["exec", vm, "--", "/bin/sh", "-c", &script])
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -536,5 +696,59 @@ mod tests {
             resolve_local_base(&macos, &cfg, &["burnbox-base-linux".to_string()]),
             None
         );
+    }
+    #[test]
+    fn tart_exec_argv_never_contains_the_captured_double_dash() {
+        // `tart exec` declares @Argument(parsing: .captureForPassthrough), so a
+        // literal `--` would become command[0] and the guest agent would fail
+        // to exec it (exit 125, empty stderr). Regression guard.
+        for interactive in [false, true] {
+            let args = tart_exec_sh("vm", "echo hi", interactive);
+            assert!(
+                !args.iter().any(|a| a == "--"),
+                "tart exec argv must not contain the passthrough `--`: {args:?}"
+            );
+            // `tart exec [ -i ] <vm> /bin/sh -c <script>`
+            let exec_at = args.iter().position(|a| a == "exec").expect("exec subcommand");
+            let vm_at = args.iter().position(|a| a == "vm").expect("vm name");
+            assert_eq!(args[exec_at + 1], if interactive { "-i" } else { "vm" });
+            assert_eq!(vm_at + 1, {
+                let sh = args.iter().position(|a| a == "/bin/sh").expect("/bin/sh");
+                assert_eq!(args[sh + 1], "-c");
+                assert_eq!(args[sh + 2], "echo hi");
+                sh
+            });
+        }
+        let plain = tart_exec_sh("vm", "true", false);
+        assert_eq!(plain, vec!["exec", "vm", "/bin/sh", "-c", "true"]);
+        let with_stdin = tart_exec_sh("vm", "true", true);
+        assert_eq!(with_stdin, vec!["exec", "-i", "vm", "/bin/sh", "-c", "true"]);
+    }
+
+    #[test]
+    fn guest_cwd_does_not_double_the_workspace_prefix() {
+        // run.rs passes "/workspace"; previously this produced "/workspace//workspace".
+        assert_eq!(guest_cwd("/workspace"), "/workspace");
+        assert_eq!(guest_cwd("/workspace/app"), "/workspace/app");
+        assert_eq!(guest_cwd("."), "/workspace");
+        assert_eq!(guest_cwd(""), "/workspace");
+        assert_eq!(guest_cwd("app"), "/workspace/app");
+        assert_eq!(guest_cwd("/"), "/");
+        assert_eq!(guest_cwd("  /workspace  "), "/workspace");
+    }
+
+    #[test]
+    fn describe_failure_explains_silent_exit_125() {
+        use std::os::unix::process::ExitStatusExt;
+        let status_125 = std::process::ExitStatus::from_raw(125 << 8);
+        let msg = describe_tart_exec_failure(&status_125, b"", b"");
+        assert!(msg.contains("125"), "{msg}");
+        assert!(msg.contains("Tart Guest Agent"), "{msg}");
+        let status_2 = std::process::ExitStatus::from_raw(2 << 8);
+        let with_err = describe_tart_exec_failure(&status_2, b"", b"tar: error exit delayed");
+        assert!(with_err.contains("tar: error"), "{with_err}");
+        let silent = describe_tart_exec_failure(&status_2, b"", b"");
+        assert!(silent.contains("exit code 2"), "{silent}");
+        assert!(silent.contains("no output"), "{silent}");
     }
 }

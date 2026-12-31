@@ -130,6 +130,26 @@ pub fn state_root() -> Result<PathBuf, String> {
     Ok(burnbox_core::util::burnbox_home()?.join("state").join("runs"))
 }
 
+/// Resolves a sandbox `cwd` argument against the host-side workspace directory.
+///
+/// Callers pass `/workspace` to mean "the sandbox workspace root" (and may pass
+/// `/workspace/sub/dir`). Using `Path::join` directly with such an absolute
+/// path would discard the workspace and point at the host's `/workspace`, which
+/// does not exist. Anything outside the workspace is re-rooted inside it.
+fn sandbox_cwd(workspace: &Path, cwd: &str) -> PathBuf {
+    let cwd = cwd.trim();
+    if cwd.is_empty() || cwd == "." || cwd == "/workspace" {
+        return workspace.to_path_buf();
+    }
+    if let Some(rest) = cwd.strip_prefix("/workspace/") {
+        return workspace.join(rest);
+    }
+    if cwd == "/" {
+        return workspace.to_path_buf();
+    }
+    workspace.join(cwd.trim_start_matches('/'))
+}
+
 impl HypervisorBackend for SeatbeltBackend {
     fn id(&self) -> &'static str {
         "seatbelt"
@@ -257,7 +277,7 @@ impl HypervisorBackend for SeatbeltBackend {
         let tmp = handle.workdir.join("tmp");
         let script = format!(
             "cd {} && exec /bin/sh -c {}",
-            shell_quote(&workspace.join(cwd).display().to_string()),
+            shell_quote(&sandbox_cwd(&workspace, cwd).display().to_string()),
             shell_quote(cmd)
         );
         let mut command = if cfg!(target_os = "macos") {
@@ -456,5 +476,17 @@ mod tests {
             NetMode::None,
         );
         assert!(!offline.contains("127.0.0.1:43210"));
+    }
+    #[test]
+    fn sandbox_cwd_keeps_paths_inside_the_workspace() {
+        let ws = Path::new("/tmp/burnbox-run/sandbox/workspace");
+        assert_eq!(sandbox_cwd(ws, "/workspace"), ws);
+        assert_eq!(sandbox_cwd(ws, "/workspace/app"), ws.join("app"));
+        assert_eq!(sandbox_cwd(ws, "."), ws);
+        assert_eq!(sandbox_cwd(ws, ""), ws);
+        assert_eq!(sandbox_cwd(ws, "app"), ws.join("app"));
+        // A caller-supplied absolute path must never escape the workspace.
+        assert_eq!(sandbox_cwd(ws, "/etc"), ws.join("etc"));
+        assert_eq!(sandbox_cwd(ws, "/"), ws);
     }
 }
