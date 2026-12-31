@@ -169,7 +169,7 @@ USAGE:
     burnbox mcp [--max-sandboxes N] [--exec-timeout SECS]
                                         MCP server (JSON-RPC 2.0 over stdio) exposing
                                         audit, run, diff, pull, ports, ls, burn to agents
-    burnbox warm [--count N] [--stop]   Keep N pre-booted, clean, offline Linux clones ready
+    burnbox warm [--count N] [--stop]   Keep N pre-booted, clean, secret-free Linux clones ready
                                         so `burnbox run` claims one in under a second
     burnbox bench [--tier lite|linux]   Measured cold vs warm latency and proxy round-trip
     burnbox help | --help | --version
