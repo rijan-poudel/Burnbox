@@ -959,7 +959,27 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         // route to it (no-op for Tart; registers the instance for the mock).
         if let Err(e) = backend.adopt_warm(&handle) {
             ui::err_line(&format!("claim warm VM: {e}"));
-            let _ = backend.destroy(&handle);
+            // Honest cleanup: if the claimed VM is destroyed, the run never
+            // really existed — drop its manifest and workdir. If the destroy
+            // fails, KEEP the manifest so `burnbox gc` can delete the VM.
+            match backend.destroy(&handle) {
+                Ok(()) => {
+                    if let Ok(path) = state::manifest_path(&manifest.id) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    if let Ok(root) = state::state_dir() {
+                        if manifest.workdir.starts_with(&root) && manifest.workdir != root {
+                            let _ = burnbox_safety::safefs::remove_under(&root, &manifest.workdir);
+                        }
+                    }
+                }
+                Err(destroy_err) => {
+                    ui::warn_line(&format!(
+                        "could not destroy claimed VM {} ({destroy_err}); manifest kept so `burnbox gc` retries",
+                        manifest.id
+                    ));
+                }
+            }
             if let Some(p) = proxy.take() {
                 p.stop();
             }
