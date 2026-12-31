@@ -548,9 +548,12 @@ fn warm_stop() -> i32 {
     let manifests = list_warm();
     let mut rc = 0;
     for m in &manifests {
-        if let Err(e) = stop_and_delete_vm(&m.vm_name()) {
-            ui::warn_line(&e);
-            rc = 1;
+        // A mock sandbox has no VM to stop; only real VMs need tart.
+        if m.backend != "mock" {
+            if let Err(e) = stop_and_delete_vm(&m.vm_name()) {
+                ui::warn_line(&e);
+                rc = 1;
+            }
         }
         let _ = remove_warm_workdir(m);
         let _ = manifest_path(&m.id).map(fs::remove_file);
