@@ -220,14 +220,21 @@ pub fn bench_run(tier: Tier, warm_path: bool, config: &Config) -> Result<RunBenc
     phases.push(Phase { label: "exec #1", ms: exec_ms });
     let t = Instant::now();
     let _ = backend.stop(&handle);
-    let _ = backend.destroy(&handle);
+    if let Err(e) = backend.destroy(&handle) {
+        // An honest bench never claims a burn that did not happen: keep the
+        // claim marker (warm path) and the workdir so `burnbox gc` can delete
+        // the VM, and surface the failure.
+        let _ = std::fs::remove_dir_all(&workdir);
+        return Err(format!(
+            "bench sandbox {} was not destroyed: {e} (kept for `burnbox gc`)",
+            handle.id
+        ));
+    }
     phases.push(Phase { label: "burn", ms: t.elapsed().as_millis() });
-    if claimed.is_some() {
+    if let Some(c) = &claimed {
         // The bench consumed the VM (claimed + burned): the run manifest path
         // is not used here, so drop the claim marker directly.
-        if let Some(c) = &claimed {
-            crate::warm::finish_claim(&c.pool_id);
-        }
+        crate::warm::finish_claim(&c.pool_id);
     }
     let _ = std::fs::remove_dir_all(&workdir);
     Ok(RunBench {

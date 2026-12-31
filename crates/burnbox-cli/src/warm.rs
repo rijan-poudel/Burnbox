@@ -595,8 +595,16 @@ fn warm_stop() -> i32 {
         // A mock sandbox has no VM to stop; only real VMs need tart.
         if m.backend != "mock" {
             if let Err(e) = stop_and_delete_vm(&m.vm_name()) {
+                // The VM may still be running: keep its manifest (and workdir)
+                // so a later `burnbox gc` / `warm --stop` finishes the delete
+                // instead of leaking the VM and claiming it was stopped.
                 ui::warn_line(&e);
+                ui::warn_line(&format!(
+                    "warm sandbox {} kept so a retry can delete its VM",
+                    m.id
+                ));
                 rc = 1;
+                continue;
             }
         }
         let _ = remove_warm_workdir(m);
@@ -909,6 +917,39 @@ mod tests {
             assert!(report.reaped.is_empty(), "{:?}", report.reaped);
             assert!(!report.errors.is_empty(), "must report the failed delete");
             assert!(marker.exists(), "marker kept for the next gc");
+            std::env::set_var("PATH", old_path);
+        });
+    }
+
+    #[test]
+    fn warm_stop_keeps_a_manifest_whose_vm_cannot_be_deleted() {
+        let _guard = env_lock();
+        with_home("stop-fail", |home| {
+            let bin = home.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let shim = bin.join("tart");
+            fs::write(
+                &shim,
+                "#!/bin/sh\nif [ \"$1\" = delete ]; then echo busy >&2; exit 1; fi\nexit 0\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let old_path = std::env::var("PATH").unwrap_or_default();
+            std::env::set_var("PATH", format!("{}:{old_path}", bin.display()));
+            let m = sample("warm-stopfail1", WarmStatus::Ready, NetMode::None);
+            fs::create_dir_all(&m.workdir).unwrap();
+            save_warm_manifest(&m).unwrap();
+            let rc = warm_stop();
+            assert_eq!(rc, 1, "a failed delete must fail the command");
+            assert!(
+                manifest_path("warm-stopfail1").unwrap().exists(),
+                "manifest kept so a retry deletes the VM"
+            );
+            assert!(m.workdir.exists(), "workdir kept with the manifest");
             std::env::set_var("PATH", old_path);
         });
     }
