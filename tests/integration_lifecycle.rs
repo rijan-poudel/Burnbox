@@ -443,6 +443,95 @@ fn egress_proxy_denies_bad_token_end_to_end() {
     handle2.stop();
 }
 
+/// Tools given `HTTP_PROXY=http://<token>@host:port` (the env burnbox injects)
+/// send `Proxy-Authorization: Basic base64(<token>:)`. The proxy must accept
+/// that token and still reject a wrong one.
+#[test]
+fn egress_proxy_accepts_the_env_injected_basic_auth_token() {
+    // base64("run-token-abc123:") = "cnVuLXRva2VuLWFiYzEyMzo="
+    let good = "Proxy-Authorization: Basic cnVuLXRva2VuLWFiYzEyMzo=\r\n";
+    let policy = burnbox_net::egress::EgressPolicy::new(
+        NetMode::Allowlist,
+        vec!["registry.npmjs.org".into()],
+        vec![],
+        "run-token-abc123".into(),
+        None,
+    );
+    assert!(policy.authorize("registry.npmjs.org", "GET", "run-token-abc123").is_ok());
+    // The token the proxy extracts from the Basic header must authorize GET.
+    let extracted = burnbox_net::egress::extract_token(good);
+    assert_eq!(extracted, "run-token-abc123");
+    assert!(policy.authorize("registry.npmjs.org", "GET", &extracted).is_ok());
+    // ...but a POST with it is still denied (read-only capability).
+    assert!(policy.authorize("registry.npmjs.org", "POST", &extracted).is_err());
+
+    // Wrong password/user in the Basic header -> denied end to end.
+    let handle = ProxyHandle::spawn("127.0.0.1:0".parse().unwrap(), policy).unwrap();
+    let mut client = TcpStream::connect(handle.addr).unwrap();
+    // base64("wrong-token:") = "d3JvbmctdG9rZW46"
+    client
+        .write_all(
+            b"GET http://registry.npmjs.org/pkg HTTP/1.1\r\nHost: registry.npmjs.org\r\nProxy-Authorization: Basic d3JvbmctdG9rZW46\r\n\r\n",
+        )
+        .unwrap();
+    let mut resp = String::new();
+    client.read_to_string(&mut resp).unwrap();
+    assert!(resp.contains("403 Forbidden"), "wrong Basic token must be denied: {resp}");
+    handle.stop();
+}
+
+/// `--cmd` (or an auto-detected `package.json` script) is launched inside the
+/// sandbox on the interactive path; the mock backend records the spawn.
+#[test]
+fn cli_interactive_launches_cmd_flag_and_auto_detected_script() {
+    for (extra, expected) in [
+        (vec!["--cmd", "npm run dev"], "npm run dev"),
+        (vec![], "npm run dev"), // fixture package.json has scripts.dev = "vite"
+    ] {
+        let home = unique_tmp("interactive-cmd-home");
+        let mut child = spawn_run(&home, "lite", &extra);
+        let _manifest_path = wait_for_manifest(&home, Duration::from_secs(20));
+        // The interactive path stays up until a signal; give the launch step a
+        // moment to run, then burn the sandbox.
+        thread::sleep(Duration::from_millis(600));
+        send_signal(child.id(), "-INT");
+        let wait_start = Instant::now();
+        let status = loop {
+            if let Some(s) = child.try_wait().unwrap() {
+                break s;
+            }
+            if wait_start.elapsed() > Duration::from_secs(20) {
+                let _ = child.kill();
+                panic!("burnbox run did not exit after SIGINT");
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(status.code(), Some(130));
+        let mut stdout = String::new();
+        if let Some(mut s) = child.stdout.take() {
+            use std::io::Read;
+            let _ = s.read_to_string(&mut stdout);
+        }
+        let mut stderr = String::new();
+        if let Some(mut s) = child.stderr.take() {
+            use std::io::Read;
+            let _ = s.read_to_string(&mut stderr);
+        }
+        let mut out = String::new();
+        out.push_str(&stdout);
+        out.push_str(&stderr);
+        assert!(
+            out.contains(expected),
+            "interactive run must launch `{expected}`: stdout={stdout} stderr={stderr}"
+        );
+        assert!(
+            out.contains("launch") || out.contains("running:"),
+            "must announce the launch: {out}"
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. Port map busy-port fallback + loopback bridge
 // ---------------------------------------------------------------------------
@@ -1010,6 +1099,14 @@ fn cli_run_accepts_exec_and_returns_command_exit_code() {
 /// is passed. This reproduces the exact `sync_in: ... failed:` (empty) failure
 /// a real first boot hit, without needing a VM. It redirects the guest
 /// workspace root to a temp dir so the test never touches the host filesystem.
+/// Tests that mutate process-global `PATH`/`HOME` must share ONE lock: a
+/// per-test mutex does not stop one test from seeing another's shim reset.
+#[cfg(unix)]
+fn env_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(unix)]
 #[test]
 fn tart_sync_in_works_with_a_tart_shim_that_mimics_real_argument_parsing() {
@@ -1033,6 +1130,17 @@ if [ "$1" = "exec" ]; then
     exit 125
   fi
   if [ "$1" = "/bin/sh" ] && [ "$2" = "-c" ]; then
+    case "$3" in
+      *"/proc/net/tcp"*)
+        # Guest-side port probe: a Vite listener (0x1435 = 5173), a second
+        # listener (0x1436 = 5174) and an ESTABLISHED row (state 01, not a
+        # listener) that must be ignored.
+        printf '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n'
+        printf '   0: 0100007F:1435 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 0000000000000000 100 0 0 10 0\n'
+        printf '   0: 00000000:1436 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 2 1 0000000000000000 100 0 0 10 0\n'
+        printf '   0: 0100007F:1435 0100007F:C001 01 00000000:00000000 00:00000000 00000000  1000        0 3 1 0000000000000000 100 0 0 10 0\n'
+        exit 0;;
+    esac
     script=$(printf '%s' "$3" | sed "s|WS=/workspace|WS=$BB_GUEST_WS|")
     if [ "$interactive" = "1" ]; then
       exec /bin/sh -c "$script"
@@ -1048,8 +1156,7 @@ exit 0
     fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
 
     // PATH/HOME are process-global; serialize against other tests that read them.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = env_lock();
     let old_path = std::env::var("PATH").unwrap_or_default();
     let old_home = std::env::var("HOME").unwrap_or_default();
     let old_ws = std::env::var("BB_GUEST_WS").ok();
@@ -1071,8 +1178,10 @@ exit 0
         meta,
     };
     let res = backend.sync_in(&handle, &tar);
-    // Also run `exec` through the same shim to check argv + cwd handling end to end.
+    // Also run `exec` and the guest port probe through the same shim to check
+    // argv + cwd handling end to end.
     let exec_res = backend.exec(&handle, "pwd && ls", &[], "/workspace");
+    let ports_res = backend.listening_ports(&handle);
 
     // Restore env before assertions so a panic cannot leak state.
     std::env::set_var("PATH", &old_path);
@@ -1096,6 +1205,11 @@ exit 0
         String::from_utf8_lossy(&out.stdout).contains(&guest_ws.display().to_string()),
         "exec must cd to the workspace root, got: {}",
         String::from_utf8_lossy(&out.stdout)
+    );
+    // The guest port probe reads the guest's own /proc/net/tcp over `tart exec`.
+    assert_eq!(
+        ports_res.expect("listening_ports must succeed through the shim"),
+        vec![5173, 5174]
     );
     let _ = fs::remove_dir_all(&dir);
 }

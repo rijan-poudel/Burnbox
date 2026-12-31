@@ -36,6 +36,9 @@ pub struct RunArgs {
     pub keep: bool,
     pub dry_run: bool,
     pub exec: Option<String>,
+    /// Command launched inside the sandbox for an interactive run (kept alive
+    /// until Ctrl-C). Absent -> auto-detected from the target, or none.
+    pub cmd: Option<String>,
     pub env: Vec<(String, String)>,
     pub include_deps: bool,
     pub expose_lan: bool,
@@ -110,6 +113,9 @@ RUN OPTIONS:
     --keep                              Preserve delta overlay after exit
     --dry-run                           Print audit receipt, skipped secrets, execution plan
     --exec \"CMD\"                        Run command and exit (ideal for CI and agents)
+    --cmd \"CMD\"                         Launch a long-running command inside the sandbox
+                                        (e.g. --cmd \"npm run dev\"); sandbox stays up
+                                        until Ctrl-C. Auto-detected when omitted.
     --env KEY=VAL                       Pass explicit safe env var (repeatable)
     --include-deps                      Include node_modules/target/.venv in the sync
     --expose-lan                        Bind port proxies on 0.0.0.0 (default: 127.0.0.1 only)
@@ -215,6 +221,7 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--keep" => out.keep = true,
             "--dry-run" => out.dry_run = true,
             "--exec" => out.exec = Some(take("--exec")?),
+            "--cmd" => out.cmd = Some(take("--cmd")?),
             "--env" => {
                 let v = take("--env")?;
                 out.env.push(burnbox_safety::env::parse_env_arg(&v)?);

@@ -6,6 +6,21 @@ use burnbox_core::types::{
 use burnbox_core::util::parse_size;
 use crate::sanitizer::SanitizeReport;
 
+/// Exact, copy-pasteable command that installs the packet filter Tart VMs use
+/// for LAN/metadata blocking (`tart run --net-softnet`). Never run by burnbox.
+pub const SOFTNET_INSTALL: &str = "brew install openai/tools/softnet";
+
+/// VM backends keep the host gateway on the guest's subnet reachable (Softnet
+/// allows it; the capability proxy listens there). Say so rather than claiming
+/// loopback is gone.
+fn gateway_caveat(caps: &BackendCaps) -> &'static str {
+    if caps.kernel_isolation {
+        " (Softnet; gateway host IP reachable for the proxy)"
+    } else {
+        ""
+    }
+}
+
 pub fn evaluate(
     spec: &SandboxSpec,
     sanitize: &SanitizeReport,
@@ -43,35 +58,54 @@ pub fn evaluate(
         ),
     });
 
-    let net_status = match spec.net_mode {
-        NetMode::None => CheckStatus::Pass,
-        NetMode::Allowlist | NetMode::Nat => {
-            if caps.kernel_isolation {
-                CheckStatus::Pass
-            } else {
-                CheckStatus::Warn
-            }
-        }
+    // Egress is only claimed when the backend can actually enforce it at a
+    // boundary the sandboxed code cannot bypass (`caps.egress_filter`). A VM
+    // backend without that capability has a NAT'd NIC the guest controls: LAN,
+    // loopback-to-host and metadata endpoints would be reachable, so we fail
+    // closed and print the exact install command instead of pretending.
+    let net_status = if caps.egress_filter {
+        CheckStatus::Pass
+    } else {
+        CheckStatus::Fail
     };
     let net_detail = match spec.net_mode {
-        NetMode::None => "OFFLINE: zero outbound packets".into(),
-        NetMode::Allowlist => format!(
-            "READ-ONLY ALLOWLIST ({} domains) + LAN/METADATA BLOCKED{}",
-            spec.read_only_domains.len(),
-            if caps.kernel_isolation {
-                ""
+        NetMode::None => {
+            if caps.egress_filter {
+                "OFFLINE: zero outbound packets (boundary deny)".into()
             } else {
-                " [Tier 1 caveat: proxy is enforced for HTTP(S); direct sockets rely on sandbox profile]"
+                format!(
+                    "NOT ENFORCED: this backend has no offline switch — install Softnet so the VM is default-denied: {}",
+                    SOFTNET_INSTALL
+                )
             }
-        ),
-        NetMode::Nat => format!(
-            "NAT + LAN/LOOPBACK/METADATA BLOCKED{}",
-            if caps.kernel_isolation {
-                ""
+        }
+        NetMode::Allowlist => {
+            if caps.egress_filter {
+                format!(
+                    "READ-ONLY ALLOWLIST ({} domains) via capability proxy + LAN/METADATA BLOCKED{}",
+                    spec.read_only_domains.len(),
+                    gateway_caveat(caps)
+                )
             } else {
-                " [Tier 1 caveat: direct sockets rely on sandbox profile]"
+                format!(
+                    "NOT ENFORCED: LAN/metadata blocking needs Softnet — {}",
+                    SOFTNET_INSTALL
+                )
             }
-        ),
+        }
+        NetMode::Nat => {
+            if caps.egress_filter {
+                format!(
+                    "NAT via capability proxy + LAN/METADATA BLOCKED{}",
+                    gateway_caveat(caps)
+                )
+            } else {
+                format!(
+                    "NOT ENFORCED: LAN/metadata blocking needs Softnet — {}",
+                    SOFTNET_INSTALL
+                )
+            }
+        }
     };
     checks.push(AuditCheck {
         label: "Egress".into(),
@@ -221,6 +255,7 @@ mod tests {
         let caps = BackendCaps {
             kernel_isolation: true,
             auto_localhost: true,
+            egress_filter: true,
             ..Default::default()
         };
         let mut report = evaluate(
@@ -250,10 +285,53 @@ mod tests {
         s.host_bind = "0.0.0.0".parse().unwrap();
         let caps = BackendCaps {
             kernel_isolation: true,
+            egress_filter: true,
             ..Default::default()
         };
         let report = evaluate(&s, &SanitizeReport::default(), &caps, &PrereqReport::ready(), &[], "tart");
         assert!(!report.passed);
         assert!(report.render().contains("requires --expose-lan"));
+    }
+
+    /// A VM backend whose NIC is not filtered must fail closed on every net
+    /// mode, naming the exact Softnet install command — never claim containment.
+    #[test]
+    fn egress_fails_closed_without_a_boundary_filter_and_names_softnet() {
+        let caps = BackendCaps {
+            kernel_isolation: true,
+            auto_localhost: true,
+            egress_filter: false,
+            ..Default::default()
+        };
+        for mode in [NetMode::None, NetMode::Allowlist, NetMode::Nat] {
+            let mut s = spec();
+            s.net_mode = mode;
+            let report = evaluate(&s, &SanitizeReport::default(), &caps, &PrereqReport::ready(), &[], "tart");
+            assert!(!report.passed, "net={mode:?} must fail closed without a filter");
+            let rendered = report.render();
+            assert!(rendered.contains("[FAIL] Egress"), "{rendered}");
+            assert!(
+                rendered.contains("brew install openai/tools/softnet"),
+                "must print the exact install command: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn egress_passes_with_a_boundary_filter_and_claims_no_caveat() {
+        let caps = BackendCaps {
+            kernel_isolation: true,
+            egress_filter: true,
+            ..Default::default()
+        };
+        let mut s = spec();
+        s.net_mode = NetMode::Allowlist;
+        s.read_only_domains = vec!["registry.npmjs.org".into(), "pypi.org".into()];
+        let report = evaluate(&s, &SanitizeReport::default(), &caps, &PrereqReport::ready(), &[], "tart");
+        assert!(report.passed, "{}", report.render());
+        let rendered = report.render();
+        assert!(rendered.contains("[PASS] Egress"), "{rendered}");
+        assert!(rendered.contains("READ-ONLY ALLOWLIST (2 domains)"), "{rendered}");
+        assert!(rendered.contains("LAN/METADATA BLOCKED"), "{rendered}");
     }
 }

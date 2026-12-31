@@ -123,6 +123,11 @@ struct Plan {
     decision_signals: Vec<String>,
     backend_id: &'static str,
     prereq_hints: Vec<String>,
+    /// Command launched for an interactive run (explicit `--cmd`, else detected
+    /// from the target). `None` -> the sandbox stays up with no guest process.
+    run_cmd: Option<String>,
+    /// True when `run_cmd` came from auto-detection rather than `--cmd`.
+    run_cmd_detected: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -148,6 +153,7 @@ fn build_plan(
     fast: bool,
     env_extra: &[(String, String)],
     exec_cmd: Option<String>,
+    cmd: Option<String>,
 ) -> Result<Plan, String> {
     let config = Config::load().unwrap_or_else(|e| {
         ui::warn_line(&format!("config.toml invalid ({e}); using built-in defaults"));
@@ -203,6 +209,12 @@ fn build_plan(
     let backend_id = backend.id();
     let audit = evaluate(&spec, &sanitize, &backend.caps(), &prereqs, &blocked, backend_id);
     let prereq_hints = if prereqs.ok { Vec::new() } else { prereqs.hints.clone() };
+    // Interactive run entry point: explicit `--cmd`, else auto-detected from the
+    // target so `burnbox run ./webapp --open` has something to serve.
+    let (run_cmd, run_cmd_detected) = match cmd {
+        Some(c) => (Some(c), false),
+        None => (burnbox_core::router::detect_run_command(target), true),
+    };
     Ok(Plan {
         spec,
         sanitize,
@@ -211,6 +223,8 @@ fn build_plan(
         decision_signals: decision.signals,
         backend_id,
         prereq_hints,
+        run_cmd,
+        run_cmd_detected,
     })
 }
 
@@ -345,6 +359,7 @@ pub fn cmd_audit(args: &AuditArgs) -> i32 {
         args.fast,
         &[],
         None,
+        None,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -367,6 +382,8 @@ struct CleanupGuard {
     backend: Arc<dyn HypervisorBackend>,
     handle: burnbox_backend::traits::InstanceHandle,
     proxy: Option<ProxyHandle>,
+    /// Extra egress-proxy listeners (e.g. the Tart VM gateway binding).
+    extra_proxies: Vec<ProxyHandle>,
     portmap: Arc<PortMap>,
     watcher: Option<PortWatcher>,
     keep: bool,
@@ -386,6 +403,9 @@ impl CleanupGuard {
         }
         self.portmap.stop();
         if let Some(p) = self.proxy.take() {
+            p.stop();
+        }
+        for p in self.extra_proxies.drain(..) {
             p.stop();
         }
         // Always stop the VM; only destroy when not kept.
@@ -553,6 +573,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         args.fast,
         &args.env,
         args.exec.clone(),
+        args.cmd.clone(),
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -570,9 +591,8 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         println!("  backend: {} ({})", plan.backend_id, plan.spec.tier.description());
         println!("  1. create_instance  → {}", plan.spec.workdir.display());
         println!(
-            "  2. start            → {} (egress proxy on 127.0.0.1:0, token auth, net={})",
-            plan.backend_id,
-            plan.spec.net_mode
+            "  2. start            → {} (egress proxy, per-run token auth, net={})",
+            plan.backend_id, plan.spec.net_mode
         );
         println!(
             "  3. sync_in          → {} sanitized bytes, one-way tar stream (no $HOME mounts)",
@@ -581,10 +601,19 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         if let Some(cmd) = &plan.spec.exec_cmd {
             println!("  4. exec             → {cmd}");
         } else {
-            println!(
-                "  4. watch ports      → poll /proc/net/tcp{{,6}} every {}ms; auto-forward to {}",
-                plan.spec.poll_interval_ms, plan.spec.host_bind
-            );
+            match &plan.run_cmd {
+                Some(cmd) => println!(
+                    "  4. launch + watch   → {} ({}); poll listening ports every {}ms; auto-forward to {}",
+                    cmd,
+                    if plan.run_cmd_detected { "auto-detected" } else { "--cmd" },
+                    plan.spec.poll_interval_ms,
+                    plan.spec.host_bind
+                ),
+                None => println!(
+                    "  4. watch ports      → poll listening ports every {}ms; auto-forward to {} (no run command detected — pass --cmd)",
+                    plan.spec.poll_interval_ms, plan.spec.host_bind
+                ),
+            }
         }
         println!(
             "  5. cleanup          → {}",
@@ -620,6 +649,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
     }
     let mut spec = plan.spec.clone();
     let mut proxy = None;
+    let mut egress_policy = None;
     if spec.net_mode != NetMode::None {
         let policy = burnbox_net::egress::EgressPolicy::new(
             spec.net_mode,
@@ -628,10 +658,11 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
             spec.egress_token.clone(),
             Some(spec.egress_log.clone()),
         );
-        match ProxyHandle::spawn("127.0.0.1:0".parse().unwrap(), policy) {
+        match ProxyHandle::spawn("127.0.0.1:0".parse().unwrap(), policy.clone()) {
             Ok(p) => {
                 spec.proxy_addr = Some(p.addr);
                 workdirs::append_log(&spec.egress_log, &format!("egress proxy listening on {}", p.addr));
+                egress_policy = Some(policy);
                 proxy = Some(p);
             }
             Err(e) => {
@@ -689,6 +720,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         backend: Arc::clone(&backend),
         handle: handle.clone(),
         proxy,
+        extra_proxies: Vec::new(),
         portmap: Arc::clone(&portmap),
         watcher: None,
         keep: spec.keep,
@@ -708,10 +740,54 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
     }
 
     ui::step("start");
-    if let Err(e) = backend.start(&handle, &spec) {
-        ui::err_line(&format!("start: {e}"));
-        guard.run_cleanup("start failed");
-        return 1;
+    let _transport = match backend.start(&handle, &spec) {
+        Ok(t) => t,
+        Err(e) => {
+            ui::err_line(&format!("start: {e}"));
+            guard.run_cleanup("start failed");
+            return 1;
+        }
+    };
+    // The guest cannot dial the host's 127.0.0.1, so a VM gets a second
+    // capability-proxy listener on its vmnet gateway IP — the only non-global
+    // address Softnet allows (and a token is still required for any request).
+    let mut exec_env = spec.env.clone();
+    if handle.backend == "tart" && spec.net_mode != NetMode::None {
+        let gateway = backend.gateway_addr(&handle);
+        match (gateway, egress_policy.as_ref()) {
+            (Some(gw), Some(policy)) => {
+                match ProxyHandle::spawn(SocketAddr::new(gw, 0), policy.clone()) {
+                    Ok(p) => {
+                        workdirs::append_log(
+                            &spec.egress_log,
+                            &format!("egress proxy for guest listening on {}", p.addr),
+                        );
+                        exec_env.extend(proxy_env_vars(
+                            &p.addr.ip().to_string(),
+                            p.addr.port(),
+                            &spec.egress_token,
+                        ));
+                        guard.extra_proxies.push(p);
+                    }
+                    Err(e) => {
+                        ui::err_line(&format!(
+                            "egress proxy on guest gateway {gw}: {e} (guest cannot reach the capability proxy)"
+                        ));
+                        guard.run_cleanup("egress proxy unreachable");
+                        return 1;
+                    }
+                }
+            }
+            _ => {
+                ui::err_line(
+                    "cannot determine the Tart VM gateway IP; the guest cannot reach the capability egress proxy",
+                );
+                guard.run_cleanup("egress proxy unreachable");
+                return 1;
+            }
+        }
+    } else if let Some(p) = spec.proxy_addr.as_ref() {
+        exec_env.extend(proxy_env_vars("127.0.0.1", p.port(), &spec.egress_token));
     }
     if interrupted() {
         let sig = SIGNAL_RECEIVED.load(Ordering::SeqCst);
@@ -741,7 +817,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
     // ---- --exec path ----
     if let Some(cmd) = &spec.exec_cmd {
         let cwd = "/workspace";
-        let out = backend.exec(&handle, cmd, &spec.env, cwd);
+        let out = backend.exec(&handle, cmd, &exec_env, cwd);
         match out {
             Ok(res) => {
                 use std::io::Write;
@@ -761,12 +837,8 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         }
     }
 
-    // ---- Interactive path: watch ports + wait for signal ----
-    let ports_to_forward: Vec<u16> = if spec.ports.is_empty() {
-        Vec::new()
-    } else {
-        spec.ports.clone()
-    };
+    // ---- Interactive path: launch, watch ports, wait for signal ----
+    let ports_to_forward: Vec<u16> = spec.ports.clone();
     let bridge: Arc<dyn PortBridge> = Arc::new(BridgeAdapter(Arc::clone(&backend), handle.clone()));
     let ports_for_watch = Arc::clone(&portmap);
     let bridge_for_watch = Arc::clone(&bridge);
@@ -785,27 +857,66 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         }
     }
 
-    if handle.backend == "seatbelt" {
-        // Tier 1: watch the host /proc for listeners started by the sandboxed process.
-            let proc_dir: Option<PathBuf> = None;
+    // Launch the dev-server/serve command inside the sandbox so `--open` has
+    // something to point at. `--cmd` wins; otherwise the command detected from
+    // the target is used and announced as such.
+    if let Some(cmd) = plan.run_cmd.clone() {
+        ui::step("launch");
+        ui::ok_line(&format!(
+            "running: {} ({})",
+            cmd,
+            if plan.run_cmd_detected { "auto-detected; override with --cmd" } else { "--cmd" }
+        ));
+        if let Err(e) = backend.spawn(&handle, &cmd, &exec_env, "/workspace") {
+            ui::warn_line(&format!("launch: {e}"));
+        }
+    } else {
+        ui::warn_line(
+            "no run command detected — pass --cmd \"npm run dev\" (or similar); the sandbox stays up with no guest process",
+        );
+    }
+
+    // Port discovery: Tier 1 reads host /proc (shared network namespace); a VM
+    // reads the guest's own /proc/net/tcp{,6} over its exec channel.
+    {
         let ignore = Config::load()
             .map(|c| c.proxy.ignore_ports)
             .unwrap_or_else(|_| burnbox_net::DEFAULT_IGNORE_PORTS.to_vec());
         let manifest_ports_cb = Arc::clone(&manifest_ports);
-        let watcher = PortWatcher::spawn(
-            spec.poll_interval_ms,
-            proc_dir,
-            ignore,
-            move |ports| {
-                for guest_port in ports {
-                    let desired = spec_for_watch.preferred_host_port(guest_port);
-                    if let Ok(f) = ports_for_watch.forward(guest_port, desired, Arc::clone(&bridge_for_watch)) {
-                        println!("{}", ui::port_line(&f.url(), f.guest_port, &note_for(&f)));
-                        manifest_ports_cb.lock().unwrap().push((f.guest_port, f.host_addr));
-                    }
+        let mut seen: Vec<u16> = manifest_ports.lock().unwrap().iter().map(|(g, _)| *g).collect();
+        let on_change = move |ports: Vec<u16>| {
+            for guest_port in ports {
+                if seen.contains(&guest_port) {
+                    continue;
                 }
-            },
-        );
+                seen.push(guest_port);
+                let desired = spec_for_watch.preferred_host_port(guest_port);
+                if let Ok(f) = ports_for_watch.forward(guest_port, desired, Arc::clone(&bridge_for_watch)) {
+                    println!("{}", ui::port_line(&f.url(), f.guest_port, &note_for(&f)));
+                    manifest_ports_cb.lock().unwrap().push((f.guest_port, f.host_addr));
+                }
+            }
+        };
+        let watcher = if handle.backend == "tart" {
+            // Poll the guest's /proc over `tart exec`; a bit gentler than /proc.
+            let poll = spec.poll_interval_ms.max(500);
+            let backend_for_probe = Arc::clone(&backend);
+            let handle_for_probe = handle.clone();
+            PortWatcher::spawn_with(
+                poll,
+                move || {
+                    backend_for_probe
+                        .listening_ports(&handle_for_probe)
+                        .unwrap_or_default()
+                },
+                on_change,
+            )
+        } else if handle.backend == "mock" {
+            // The in-memory mock has no network namespace to watch.
+            PortWatcher::spawn_with(spec.poll_interval_ms, Vec::new, on_change)
+        } else {
+            PortWatcher::spawn(spec.poll_interval_ms, None, ignore, on_change)
+        };
         guard.watcher = Some(watcher);
     }
 
@@ -868,6 +979,24 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
     // Mark cleanup complete so Drop does not run it twice.
     armed.store(false, Ordering::SeqCst);
     130
+}
+
+/// Environment a sandboxed tool reads to send HTTP(S) through the capability
+/// proxy. The per-run token rides in the URL userinfo, which curl/npm/pip/git
+/// turn into `Proxy-Authorization: Basic base64(token:)` — accepted by
+/// `burnbox_net::egress::extract_token`.
+fn proxy_env_vars(host: &str, port: u16, token: &str) -> Vec<(String, String)> {
+    let url = format!("http://{token}@{host}:{port}");
+    vec![
+        ("HTTP_PROXY".into(), url.clone()),
+        ("HTTPS_PROXY".into(), url.clone()),
+        ("ALL_PROXY".into(), url.clone()),
+        ("http_proxy".into(), url.clone()),
+        ("https_proxy".into(), url.clone()),
+        ("all_proxy".into(), url),
+        ("NO_PROXY".into(), "localhost,127.0.0.1,::1".into()),
+        ("no_proxy".into(), "localhost,127.0.0.1,::1".into()),
+    ]
 }
 
 fn note_for(f: &ForwardResult) -> String {

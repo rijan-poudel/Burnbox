@@ -259,7 +259,39 @@ impl EgressPolicy {
     }
 }
 
+/// Decodes standard base64 (used for `Proxy-Authorization: Basic`).
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf: u32 = 0;
+    let mut bits: u32 = 0;
+    for b in input.bytes() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        } as u32;
+        buf = (buf << 6) | v;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Some(out)
+}
+
 /// Extracts the per-run token from proxy request headers.
+///
+/// Accepts the header forms real tools emit:
+/// * `Proxy-Authorization: Bearer <token>` / `X-Burnbox-Token: <token>`
+/// * `Proxy-Authorization: Basic base64(<token>:)` — what curl, npm, pip and
+///   git send when the proxy URL embeds credentials (`http://<token>@host:port`).
 pub fn extract_token(headers: &str) -> String {
     for line in headers.lines() {
         let (name, value) = line.split_once(':').unwrap_or((line, ""));
@@ -271,6 +303,15 @@ pub fn extract_token(headers: &str) -> String {
                 .or_else(|| value.strip_prefix("Bearer "))
             {
                 return tok.trim().to_string();
+            }
+            if value
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("basic "))
+            {
+                let decoded = base64_decode(value.get(6..).unwrap_or("")).unwrap_or_default();
+                let text = String::from_utf8_lossy(&decoded).into_owned();
+                // `Basic base64(user:password)` — the token is the user part.
+                return text.split(':').next().unwrap_or("").trim().to_string();
             }
             return value.to_string();
         }
@@ -629,6 +670,31 @@ mod tests {
         assert!(p.authorize("127.0.0.1", "GET", "test-token").is_err());
         assert_eq!(extract_token("Proxy-Authorization: Bearer test-token\r\n"), "test-token");
         assert_eq!(extract_token("X-Burnbox-Token: test-token\r\n"), "test-token");
+        // Tools given `http://<token>@host:port` send Basic auth; the token is
+        // the user part. base64("test-token:") = "dGVzdC10b2tlbjo=".
+        assert_eq!(
+            extract_token("Proxy-Authorization: Basic dGVzdC10b2tlbjo=\r\n"),
+            "test-token"
+        );
+        // base64("test-token") without a colon also works.
+        assert_eq!(
+            extract_token("Proxy-Authorization: Basic dGVzdC10b2tlbg==\r\n"),
+            "test-token"
+        );
+        // A malformed Basic header yields no token (never the raw header text).
+        assert_eq!(extract_token("Proxy-Authorization: Basic !!!not-base64\r\n"), "");
+        // Multi-byte characters must never panic the header scan: a value whose
+        // 6th byte is not a char boundary is not "Basic ", so it fails closed
+        // (that string can never equal the run token in `authorize`).
+        assert_ne!(
+            extract_token("Proxy-Authorization: basic\u{00e1}\u{00e2}\u{20ac}ic dGVzdA==\r\n"),
+            "test-token"
+        );
+        // Case-insensitive scheme — npm lowercases the header name and value.
+        assert_eq!(
+            extract_token("proxy-authorization: BASIC dGVzdC10b2tlbjo=\r\n"),
+            "test-token"
+        );
     }
 
     #[test]

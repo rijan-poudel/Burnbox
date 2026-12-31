@@ -176,6 +176,12 @@ pub struct BackendCaps {
     pub clipboard: bool,
     pub auto_localhost: bool,
     pub kernel_isolation: bool,
+    /// The backend can enforce the egress policy at a boundary the sandboxed
+    /// code cannot bypass (Tier 1: Seatbelt/bwrap deny all outbound except the
+    /// capability proxy; Tier 2: Softnet packet filter blocks every non-global
+    /// IPv4 destination). Without this the audit must not claim egress is
+    /// contained.
+    pub egress_filter: bool,
 }
 
 impl BackendCaps {
@@ -203,6 +209,9 @@ impl BackendCaps {
         }
         if self.auto_localhost {
             items.push("auto-localhost");
+        }
+        if self.egress_filter {
+            items.push("netfilter");
         }
         items.join(", ")
     }

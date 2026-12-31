@@ -10,12 +10,13 @@ use burnbox_core::types::{BackendCaps, PrereqReport, SandboxSpec, Tier};
 use burnbox_core::util::{now_iso8601, write_atomic, Json};
 use burnbox_core::Config;
 use burnbox_safety::safefs::remove_under;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -187,6 +188,39 @@ fn wait_for_guest_agent(vm: &str, timeout: Duration) -> Result<(), String> {
     }
 }
 
+/// vmnet shared mode hands out a /24 per VM network whose gateway is the first
+/// host address (e.g. guest `192.168.64.7` -> gateway `192.168.64.1`).
+fn gateway_from_guest_ip(ip: IpAddr) -> Option<IpAddr> {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            Some(IpAddr::V4(std::net::Ipv4Addr::new(o[0], o[1], o[2], 1)))
+        }
+        IpAddr::V6(_) => None,
+    }
+}
+
+/// Reads the last `n` non-empty lines of a log file (best-effort).
+fn read_log_tail(path: &Path, n: usize) -> String {
+    let Ok(text) = fs::read_to_string(path) else {
+        return String::new();
+    };
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    let start = lines.len().saturating_sub(n);
+    lines[start..].join(" | ")
+}
+
+/// Softnet needs root (SUID bit or passwordless sudo). When `tart run` reports
+/// that, tell the user exactly how to fix it instead of leaving a bare error.
+fn softnet_privilege_hint(log_tail: &str) -> String {
+    let lower = log_tail.to_ascii_lowercase();
+    if lower.contains("root privileges") || lower.contains("passwordless sudo") {
+        " — Softnet needs root: set its SUID bit (`sudo chown root:wheel $(which softnet) && sudo chmod u+s $(which softnet)`) or configure passwordless sudo".to_string()
+    } else {
+        String::new()
+    }
+}
+
 /// The remote base image configured for a tier.
 fn base_image<'a>(spec: &SandboxSpec, config: &'a Config) -> &'a str {
     match spec.tier {
@@ -217,6 +251,16 @@ fn init_cmd_for(tier: Tier) -> &'static str {
 /// to `openai/tools`, so hints must never print the old tap.
 pub const TART_INSTALL_CMD: &str = "brew install openai/tools/tart";
 
+/// Exact command that installs Softnet, the Tart packet filter used to block
+/// every non-global IPv4 destination (LAN, loopback-to-host, metadata, CGNAT).
+/// Softnet requires macOS 26 (Tahoe).
+pub const SOFTNET_INSTALL_CMD: &str = "brew install openai/tools/softnet";
+
+/// Whether Softnet is on PATH (Tart finds it there; see `Softnet.swift`).
+fn softnet_available() -> bool {
+    find_in_path("softnet")
+}
+
 /// Local VM names reported by `tart list -q` (empty when the command fails).
 fn local_vms() -> Vec<String> {
     match run_cmd("tart", &["list", "-q"], None) {
@@ -245,16 +289,55 @@ fn resolve_local_base(spec: &SandboxSpec, config: &Config, local: &[String]) -> 
 }
 
 #[derive(Debug, Default)]
-pub struct TartBackend;
+pub struct TartBackend {
+    /// Children spawned by `spawn` (long-running guest commands). They are
+    /// reaped here on `stop`/`destroy`.
+    spawned: Arc<Mutex<HashMap<String, u32>>>,
+}
 
 impl TartBackend {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
 
     fn vm_name(&self, id: &str) -> String {
         format!("burnbox-{id}")
     }
+
+    /// Kills any long-running `tart exec` child started for `handle.id`.
+    fn kill_spawned(&self, id: &str) {
+        if let Some(pid) = self.spawned.lock().unwrap().remove(id) {
+            let _ = Command::new("kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+
+}
+
+/// Builds the `tart run` argv for a sandbox.
+///
+/// `spec.net_mode` decides the network device:
+/// * `None`     → `--net-softnet --net-softnet-block=0.0.0.0/0` (default-deny)
+/// * otherwise  → `--net-softnet` (Softnet's default: only globally routable
+///   IPv4 + the bridge gateway; LAN, loopback-to-host, link-local/metadata and
+///   CGNAT are dropped)
+///
+/// Softnet is mandatory: without it the VM gets Tart's shared NAT with no
+/// filter, which would let sandboxed code reach the LAN and `169.254.169.254`.
+fn tart_run_args(vm: &str, spec: &SandboxSpec) -> Vec<String> {
+    let mut args: Vec<String> = vec!["run".into()];
+    if spec.tier == Tier::Linux {
+        args.push("--no-graphics".into());
+    }
+    args.push("--net-softnet".into());
+    if spec.net_mode == burnbox_core::types::NetMode::None {
+        args.push("--net-softnet-block=0.0.0.0/0".into());
+    }
+    args.push(vm.to_string());
+    args
 }
 
 impl HypervisorBackend for TartBackend {
@@ -272,6 +355,9 @@ impl HypervisorBackend for TartBackend {
             clipboard: false,
             auto_localhost: true,
             kernel_isolation: true,
+            // Softnet (the Tart packet filter) is what makes the CIDR/offline
+            // claims true; without it the VM NIC is unfiltered NAT.
+            egress_filter: cfg!(target_os = "macos") && softnet_available(),
         }
     }
 
@@ -291,24 +377,31 @@ impl HypervisorBackend for TartBackend {
         let base = base_image(spec, config);
         let alias = base_alias(spec.tier);
         let local = local_vms();
-        if resolve_local_base(spec, config, &local).is_some() {
-            let mut r = PrereqReport::ready();
-            if spec.gpu {
-                r.warnings.push(
-                    "GPU acceleration requires a Venus-capable Tart/libkrun image; verify with `burnbox doctor`"
-                        .into(),
-                );
-            }
-            r
-        } else {
-            PrereqReport::fail(
+        if resolve_local_base(spec, config, &local).is_none() {
+            return PrereqReport::fail(
                 format!("base image '{base}' not installed"),
                 format!(
                     "download once with explicit confirmation: {} (clones {base} -> {alias})",
                     init_cmd_for(spec.tier)
                 ),
-            )
+            );
         }
+        if !softnet_available() {
+            return PrereqReport::fail(
+                "softnet (Tart packet filter for LAN/metadata blocking)",
+                format!(
+                    "install Softnet (requires macOS 26+): {SOFTNET_INSTALL_CMD} — or use `--tier lite` for Seatbelt-isolated runs"
+                ),
+            );
+        }
+        let mut r = PrereqReport::ready();
+        if spec.gpu {
+            r.warnings.push(
+                "GPU acceleration requires a Venus-capable Tart/libkrun image; verify with `burnbox doctor`"
+                    .into(),
+            );
+        }
+        r
     }
 
     fn create_instance(&self, spec: &SandboxSpec, config: &Config) -> Result<InstanceHandle, String> {
@@ -344,22 +437,39 @@ impl HypervisorBackend for TartBackend {
 
     fn start(&self, handle: &InstanceHandle, spec: &SandboxSpec) -> Result<GuestTransport, String> {
         let vm = handle.vm_name.as_deref().ok_or("missing Tart VM name")?;
-        let mut args = vec!["run"];
-        if spec.tier == Tier::Linux {
-            args.push("--no-graphics");
+        if !softnet_available() {
+            return Err(format!(
+                "Softnet is required to isolate Tart VM networking (LAN/metadata blocking); install it: {SOFTNET_INSTALL_CMD} (requires macOS 26+)"
+            ));
         }
-        args.push(vm);
-        // Launch detached; tart run holds the foreground until the VM stops.
-        Command::new("tart")
+        let args = tart_run_args(vm, spec);
+        // `tart run` holds the foreground until the VM stops. Its output goes to
+        // a log in the run workdir instead of /dev/null so a Softnet privilege
+        // failure (or any other early exit) is reported verbatim, not as a
+        // mysterious timeout.
+        let log_path = handle.workdir.join("tart-run.log");
+        let log = fs::File::create(&log_path)
+            .map_err(|e| format!("create {}: {e}", log_path.display()))?;
+        let log_err = log.try_clone().map_err(|e| e.to_string())?;
+        let mut child = Command::new("tart")
             .args(&args)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log_err))
             .spawn()
             .map_err(|e| format!("start tart VM '{vm}': {e}"))?;
 
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
+            // A dead `tart run` can never produce an IP: surface why.
+            if let Ok(Some(status)) = child.try_wait() {
+                let tail = read_log_tail(&log_path, 20);
+                return Err(format!(
+                    "`tart run {vm}` exited before the VM got an IP ({status}): {}{}",
+                    if tail.is_empty() { "(no output)" } else { &tail },
+                    softnet_privilege_hint(&tail)
+                ));
+            }
             if let Ok(ip_str) = run_cmd("tart", &["ip", vm], None) {
                 let ip_str = ip_str.lines().next().unwrap_or("").trim();
                 if let Ok(ip) = ip_str.parse::<IpAddr>() {
@@ -373,8 +483,14 @@ impl HypervisorBackend for TartBackend {
                 }
             }
             if Instant::now() >= deadline {
+                let tail = read_log_tail(&log_path, 20);
                 return Err(format!(
-                    "timed out waiting for Tart VM '{vm}' IP (try `tart ip {vm}`)"
+                    "timed out waiting for Tart VM '{vm}' IP (try `tart ip {vm}`){}",
+                    if tail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; `tart run` log: {tail}")
+                    }
                 ));
             }
             thread::sleep(Duration::from_millis(250));
@@ -469,6 +585,93 @@ impl HypervisorBackend for TartBackend {
             stdout: out.stdout,
             stderr,
         })
+    }
+
+    /// Launches a long-running guest command whose stdout/stderr stream
+    /// straight to this terminal. `-i` is NOT needed (Tart forwards the child's
+    /// stdout/stderr regardless of interactive mode); stdin stays closed.
+    fn spawn(
+        &self,
+        handle: &InstanceHandle,
+        cmd: &str,
+        env: &[(String, String)],
+        cwd: &str,
+    ) -> Result<(), String> {
+        let vm = handle.vm_name.as_deref().ok_or("missing Tart VM name")?;
+        let dir = guest_cwd(cwd);
+        let mut script = String::from(guest_ws_load());
+        script.push_str("; ");
+        if dir == "/workspace" {
+            script.push_str("cd \"$WS\" && ");
+        } else if let Some(rest) = dir.strip_prefix("/workspace/") {
+            script.push_str(&format!("cd \"$WS\" && cd {} && ", shell_quote(rest)));
+        } else {
+            script.push_str(&format!("cd {} && ", shell_quote(&dir)));
+        }
+        for (k, v) in env {
+            script.push_str(&format!("export {k}={} && ", shell_quote(v)));
+        }
+        script.push_str(&format!("exec /bin/sh -c {}", shell_quote(cmd)));
+        let args = tart_exec_sh(vm, &script, false);
+        let child = Command::new("tart")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| format!("tart exec '{vm}': {e}"))?;
+        self.spawned
+            .lock()
+            .unwrap()
+            .insert(handle.id.clone(), child.id());
+        let id = handle.id.clone();
+        let spawned = Arc::clone(&self.spawned);
+        // Reap the child when it exits (or when the VM stops).
+        thread::spawn(move || {
+            let mut child = child;
+            let _ = child.wait();
+            spawned.lock().unwrap().remove(&id);
+        });
+        Ok(())
+    }
+
+    /// Reads the guest's own `/proc/net/tcp{,6}` so listening ports inside the
+    /// VM show up in `PortMap` without any guest-side agent.
+    fn listening_ports(&self, handle: &InstanceHandle) -> Result<Vec<u16>, String> {
+        let vm = handle.vm_name.as_deref().ok_or("missing Tart VM name")?;
+        let script = "cat /proc/net/tcp /proc/net/tcp6 2>/dev/null";
+        let args = tart_exec_sh(vm, script, false);
+        let out = Command::new("tart")
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|e| format!("tart exec '{vm}': {e}"))?;
+        if !out.status.success() {
+            return Ok(Vec::new());
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        Ok(burnbox_net::portwatch::parse_proc_net_tcp(
+            &text,
+            burnbox_net::DEFAULT_IGNORE_PORTS,
+        ))
+    }
+
+    /// The VM's default gateway = the host side of the vmnet bridge, where the
+    /// capability egress proxy listens so the guest can dial it.
+    fn gateway_addr(&self, handle: &InstanceHandle) -> Option<IpAddr> {
+        let vm = handle.vm_name.as_deref()?;
+        let script = "ip -4 route show default 2>/dev/null | awk '{print $3; exit}'";
+        if let Ok(out) = run_cmd("tart", &["exec", vm, "/bin/sh", "-c", script], None) {
+            if let Ok(ip) = out.trim().parse::<IpAddr>() {
+                return Some(ip);
+            }
+        }
+        // Fallback: vmnet shared mode is a /24 whose gateway is the first host.
+        let ip_str = run_cmd("tart", &["ip", vm], None).ok()?;
+        let ip: IpAddr = ip_str.lines().next()?.trim().parse().ok()?;
+        gateway_from_guest_ip(ip)
     }
 
     /// Bridges a host `127.0.0.1` connection into guest `127.0.0.1:<port>` via
@@ -570,6 +773,7 @@ impl HypervisorBackend for TartBackend {
     }
 
     fn stop(&self, handle: &InstanceHandle) -> Result<(), String> {
+        self.kill_spawned(&handle.id);
         if let Some(vm) = &handle.vm_name {
             let _ = run_cmd("tart", &["stop", vm], None);
         }
@@ -577,6 +781,7 @@ impl HypervisorBackend for TartBackend {
     }
 
     fn destroy(&self, handle: &InstanceHandle) -> Result<(), String> {
+        self.kill_spawned(&handle.id);
         if let Some(vm) = &handle.vm_name {
             if is_protected_base(vm, &Config::builtin()) {
                 return Err(format!("refusing to delete protected base image '{vm}'"));
@@ -750,5 +955,72 @@ mod tests {
         let silent = describe_tart_exec_failure(&status_2, b"", b"");
         assert!(silent.contains("exit code 2"), "{silent}");
         assert!(silent.contains("no output"), "{silent}");
+    }
+
+    #[test]
+    fn tart_run_always_uses_softnet_and_offline_blocks_everything() {
+        // net none -> default-deny packet filter
+        let mut s = spec(Tier::Linux);
+        s.net_mode = burnbox_core::types::NetMode::None;
+        let args = tart_run_args("vm1", &s);
+        assert_eq!(args[0], "run");
+        assert!(args.contains(&"--no-graphics".to_string()), "{args:?}");
+        assert!(args.contains(&"--net-softnet".to_string()), "{args:?}");
+        assert!(args.contains(&"--net-softnet-block=0.0.0.0/0".to_string()), "{args:?}");
+        assert_eq!(args.last().unwrap(), "vm1");
+        // allowlist/nat -> softnet default (globally-routable IPv4 + gateway only)
+        for mode in [
+            burnbox_core::types::NetMode::Allowlist,
+            burnbox_core::types::NetMode::Nat,
+        ] {
+            s.net_mode = mode;
+            let args = tart_run_args("vm1", &s);
+            assert!(args.contains(&"--net-softnet".to_string()), "{args:?}");
+            assert!(
+                !args.iter().any(|a| a.starts_with("--net-softnet-block")),
+                "allowlist/nat must keep Softnet's LAN/metadata defaults: {args:?}"
+            );
+            // No unfiltered network modes are ever selected.
+            assert!(!args.iter().any(|a| a == "--net-bridged" || a == "--net-host"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn softnet_install_hint_is_the_live_tap() {
+        assert_eq!(SOFTNET_INSTALL_CMD, "brew install openai/tools/softnet");
+    }
+
+    #[test]
+    fn privilege_hint_only_fires_for_softnet_root_errors() {
+        let root_err = "root privileges are required to run and passwordless sudo was not available";
+        let hint = softnet_privilege_hint(root_err);
+        assert!(hint.contains("chmod u+s"), "{hint}");
+        assert!(hint.contains("sudo chown root:wheel"), "{hint}");
+        // Unrelated errors must not get the Softnet advice.
+        assert!(softnet_privilege_hint("tart: image not found").is_empty());
+        assert!(softnet_privilege_hint("").is_empty());
+    }
+
+    #[test]
+    fn gateway_falls_back_to_first_host_of_the_guest_slash24() {
+        let ip: IpAddr = "192.168.64.7".parse().unwrap();
+        assert_eq!(
+            gateway_from_guest_ip(ip),
+            Some("192.168.64.1".parse::<IpAddr>().unwrap())
+        );
+        // IPv6 has no implied /24 gateway.
+        assert_eq!(gateway_from_guest_ip("fd00::1".parse().unwrap()), None);
+    }
+
+    #[test]
+    fn log_tail_reads_last_non_empty_lines_only() {
+        let dir = std::env::temp_dir().join(format!("bb-tart-log-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("tart-run.log");
+        fs::write(&p, "line1\n\nline2\nline3\n").unwrap();
+        assert_eq!(read_log_tail(&p, 2), "line2 | line3");
+        assert_eq!(read_log_tail(&p, 99), "line1 | line2 | line3");
+        assert_eq!(read_log_tail(&dir.join("missing.log"), 5), "");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
