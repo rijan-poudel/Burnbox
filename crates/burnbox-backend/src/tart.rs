@@ -6,6 +6,7 @@
 
 use crate::seatbelt::state_root;
 use crate::traits::{GuestTransport, HypervisorBackend, InstanceHandle, SnapshotMeta};
+use burnbox_core::procstream::ExecStream;
 use burnbox_core::types::{BackendCaps, PrereqReport, SandboxSpec, Tier};
 use burnbox_core::util::{now_iso8601, write_atomic, Json};
 use burnbox_core::Config;
@@ -836,6 +837,24 @@ impl HypervisorBackend for TartBackend {
             spawned.lock().unwrap().remove(&id);
         });
         Ok(())
+    }
+
+    /// Starts a **persistent** `tart exec` that prints a framed
+    /// `/proc/net/tcp{,6}` snapshot every 250 ms. The caller feeds its lines to
+    /// `portwatch::StreamParser` — one long-lived stream instead of a fresh
+    /// `tart exec` per poll.
+    ///
+    /// The guest script is a `while :; do ...; done` loop: nothing on the guest
+    /// needs cleanup, and killing the host-side child (dropping the stream)
+    /// ends it. Exit 125 from the agent (the CLI banner's `tart exec` can't
+    /// start the script) surfaces as an `Err` from the first read — the
+    /// watcher then gives up and the caller falls back to polling.
+    fn exec_stream(&self, handle: &InstanceHandle, cmd: &str) -> Result<ExecStream, String> {
+        let vm = handle.vm_name.as_deref().ok_or("missing Tart VM name")?;
+        let args = tart_exec_sh(vm, cmd, false);
+        let arg_refs: Vec<String> = args;
+        ExecStream::spawn("tart", &arg_refs, false)
+            .map_err(|e| format!("tart exec '{vm}' (stream): {e}"))
     }
 
     /// Reads the guest's own `/proc/net/tcp{,6}` so listening ports inside the

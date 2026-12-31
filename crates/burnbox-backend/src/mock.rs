@@ -86,6 +86,21 @@ impl HypervisorBackend for MockBackend {
         Ok(handle)
     }
 
+    fn adopt_warm(&self, handle: &InstanceHandle) -> Result<(), String> {
+        self.instances.lock().unwrap().insert(
+            handle.id.clone(),
+            MockInstance {
+                handle: handle.clone(),
+                tar_bytes: Vec::new(),
+                exec_history: Vec::new(),
+                started: true,
+                stopped: false,
+                destroyed: false,
+            },
+        );
+        Ok(())
+    }
+
     fn start(&self, handle: &InstanceHandle, _spec: &SandboxSpec) -> Result<GuestTransport, String> {
         let mut map = self.instances.lock().unwrap();
         let inst = map

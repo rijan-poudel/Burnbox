@@ -391,9 +391,21 @@ pub struct RunManifest {
     pub forwarded_ports: Vec<(u16, SocketAddr)>,
     pub egress_token: String,
     pub parent: Option<String>,
+    /// The backend VM name when it differs from `burnbox-<id>` (e.g. a claimed
+    /// warm VM keeps its pool name `burnbox-warm-<hex>`). `None` → derived.
+    pub vm_name: Option<String>,
 }
 
 impl RunManifest {
+    /// The VM name to stop/delete for this run. Normally `burnbox-<id>`; a
+    /// claimed warm sandbox keeps its pool name (`burnbox-warm-<hex>`).
+    pub fn vm_name(&self) -> String {
+        match &self.vm_name {
+            Some(name) if !name.is_empty() => name.clone(),
+            _ => format!("burnbox-{}", self.id),
+        }
+    }
+
     pub fn to_json(&self) -> String {
         let mut map = BTreeMap::new();
         map.insert("id".into(), Json::Str(self.id.clone()));
@@ -429,6 +441,9 @@ impl RunManifest {
                 None => Json::Null,
             },
         );
+        if let Some(vm) = &self.vm_name {
+            map.insert("vm_name".into(), Json::Str(vm.clone()));
+        }
         Json::Obj(map).to_json_string()
     }
 
@@ -480,6 +495,11 @@ impl RunManifest {
                 .and_then(Json::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
+            vm_name: v
+                .get("vm_name")
+                .and_then(Json::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
         })
     }
 
@@ -496,6 +516,140 @@ impl RunManifest {
         };
         format!("http://{host}:{host_port}")
     }
+}
+
+/// Lifecycle of a pre-booted warm sandbox in the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmStatus {
+    /// Booting or not yet confirmed ready; not claimable.
+    Booting,
+    /// Booted, guest agent answering, zero workspace content, claimable by one run.
+    Ready,
+    /// Claimed by a run identifier (`claimed_by`); no longer claimable.
+    Claimed,
+}
+
+impl fmt::Display for WarmStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            WarmStatus::Booting => "booting",
+            WarmStatus::Ready => "ready",
+            WarmStatus::Claimed => "claimed",
+        })
+    }
+}
+
+impl FromStr for WarmStatus {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "booting" => Ok(WarmStatus::Booting),
+            "ready" => Ok(WarmStatus::Ready),
+            "claimed" => Ok(WarmStatus::Claimed),
+            _ => Err(format!("unknown warm status '{s}'")),
+        }
+    }
+}
+
+/// Manifest for one pooled warm sandbox under `state/warm/<id>.json`.
+///
+/// A warm sandbox is a pre-booted, offline (`--net none`), zero-mount Linux
+/// clone with an empty workspace: no host files, no secrets, no egress. It
+/// exists only so `burnbox run` can claim it and skip the boot wait. The
+/// owning `burnbox warm` process holds `pid`; when that pid dies the manifest
+/// is an orphan and `burnbox gc` reclaims it (VM + workdir + manifest).
+#[derive(Debug, Clone)]
+pub struct WarmManifest {
+    /// Pool id, e.g. `warm-1a2b3c4d`. The Tart VM is `burnbox-warm-<id>`.
+    pub id: String,
+    pub tier: Tier,
+    pub backend: String,
+    /// Network posture the VM was booted with. Only `none` vs online matters:
+    /// an offline (`--net none`) run never claims an online warm VM.
+    pub net: crate::types::NetMode,
+    /// Creator pid (informational; the process that built this warm VM).
+    /// Liveness is decided by probing the VM's guest agent, not this pid.
+    pub pid: u32,
+    pub created_at: String,
+    pub status: WarmStatus,
+    pub workdir: PathBuf,
+    /// Run id that claimed this sandbox, if any.
+    pub claimed_by: Option<String>,
+}
+
+impl WarmManifest {
+    /// The Tart VM name for this warm sandbox. Pool ids already carry the
+    /// `warm-` prefix, so the VM is `burnbox-warm-<hex>` (matching the
+    /// `burnbox-<id>` convention every other sandbox uses).
+    pub fn vm_name(&self) -> String {
+        if self.id.starts_with("warm-") {
+            format!("burnbox-{}", self.id)
+        } else {
+            format!("burnbox-warm-{}", self.id)
+        }
+    }
+
+    pub fn to_json(&self) -> String {
+        let mut map = BTreeMap::new();
+        map.insert("id".into(), Json::Str(self.id.clone()));
+        map.insert("tier".into(), Json::Str(self.tier.as_str().into()));
+        map.insert("backend".into(), Json::Str(self.backend.clone()));
+        map.insert("net".into(), Json::Str(self.net.as_str().into()));
+        map.insert("pid".into(), Json::Num(self.pid as i64));
+        map.insert("created_at".into(), Json::Str(self.created_at.clone()));
+        map.insert("status".into(), Json::Str(self.status.to_string()));
+        map.insert("workdir".into(), Json::Str(self.workdir.display().to_string()));
+        map.insert(
+            "claimed_by".into(),
+            match &self.claimed_by {
+                Some(p) => Json::Str(p.clone()),
+                None => Json::Null,
+            },
+        );
+        Json::Obj(map).to_json_string()
+    }
+
+    pub fn from_json(s: &str) -> Result<Self, String> {
+        let v = Json::parse(s)?;
+        let req = |key: &str| -> Result<&str, String> {
+            v.get(key)
+                .and_then(Json::as_str)
+                .ok_or_else(|| format!("warm manifest missing string field '{key}'"))
+        };
+        let pid = v.get("pid").and_then(Json::as_i64).unwrap_or(0) as u32;
+        let net = v
+            .get("net")
+            .and_then(Json::as_str)
+            .map(|s| s.parse::<crate::types::NetMode>())
+            .transpose()?
+            .unwrap_or(crate::types::NetMode::Allowlist);
+        Ok(Self {
+            id: req("id")?.into(),
+            tier: req("tier")?.parse()?,
+            backend: req("backend")?.into(),
+            net,
+            pid,
+            created_at: req("created_at")?.into(),
+            status: req("status")?.parse()?,
+            workdir: PathBuf::from(req("workdir")?),
+            claimed_by: v
+                .get("claimed_by")
+                .and_then(Json::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+        })
+    }
+}
+
+pub fn new_warm_id() -> String {
+    format!("warm-{}", crate::util::short_random_hex())
+}
+
+pub fn default_warm_workdir(id: &str) -> Result<PathBuf, String> {
+    Ok(crate::util::burnbox_home()?
+        .join("state")
+        .join("warm")
+        .join(id))
 }
 
 pub fn new_run_id() -> String {
@@ -548,6 +702,7 @@ mod tests {
             forwarded_ports: vec![(3000, "127.0.0.1:13000".parse().unwrap())],
             egress_token: "abcd".into(),
             parent: Some("bb-0".into()),
+            vm_name: None,
         };
         let parsed = RunManifest::from_json(&m.to_json()).unwrap();
         assert_eq!(parsed.id, m.id);

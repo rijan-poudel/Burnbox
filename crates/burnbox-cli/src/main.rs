@@ -1,9 +1,11 @@
 //! `burnbox` — zero-trust ephemeral sandboxes for untrusted repos, build
 //! scripts, and AI agents.
 
+mod bench;
 mod cli;
 mod doctor;
 mod mcp;
+mod warm;
 mod setup;
 mod run;
 mod state;
@@ -48,6 +50,8 @@ fn main() -> ExitCode {
         cli::Command::Undo(id) => cmd_undo(id.as_deref()),
         cli::Command::Burn(args) => cmd_burn(&args),
         cli::Command::Gc => cmd_gc(),
+        cli::Command::Warm(args) => warm::cmd_warm(&args),
+        cli::Command::Bench(args) => bench::cmd_bench(&args),
         cli::Command::Mcp(args) => mcp::cmd_mcp(&args),
         cli::Command::McpHelp => {
             print!("{}", cli::MCP_HELP_TEXT);
@@ -208,6 +212,20 @@ fn cmd_ls() -> i32 {
                 format_bytes(disk),
                 m.target.display()
             );
+        }
+    }
+    let warm_lines = warm::ls_lines();
+    println!();
+    println!("{}", ui::bold("Warm pool (burnbox warm)"));
+    if warm_lines.is_empty() {
+        println!("  (none) — pre-boot one with `burnbox warm` so `burnbox run` claims it in <1s");
+    } else {
+        println!(
+            "  {:<28} {:<8} {:<8} {:<6} {:<8} VM",
+            "WARM ID", "STATUS", "TIER", "NET", "ALIVE"
+        );
+        for line in &warm_lines {
+            println!("{line}");
         }
     }
     println!();
@@ -506,7 +524,7 @@ pub fn burn_outcome(args: &cli::BurnArgs) -> BurnOutcome {
             }
         };
         if m.tier.backend_id() == "tart" && m.backend == "tart" {
-            let vm = format!("burnbox-{}", m.id);
+            let vm = m.vm_name();
             if burnbox_backend::is_protected_base(&vm, &Config::builtin()) {
                 out.warnings
                     .push(format!("refusing to delete protected base image '{vm}'"));
@@ -564,6 +582,7 @@ fn cmd_gc() -> i32 {
         }
     };
     let stale = state::reap_stale_dirs();
+    let warm_report = warm::reap_warm();
     println!("{}", ui::bold("burnbox gc — orphan reaper"));
     for id in &report.reaped {
         println!("  {} reaped dead sandbox {}", ui::green("✓"), id);
@@ -574,10 +593,23 @@ fn cmd_gc() -> i32 {
     for id in &stale {
         println!("  {} removed stale run dir {}", ui::green("✓"), id);
     }
-    for e in &report.errors {
+    for id in &warm_report.reaped {
+        println!("  {} reaped dead warm sandbox {}", ui::green("✓"), id);
+    }
+    for id in &warm_report.orphaned_claims {
+        println!("  {} reclaimed orphaned warm claim {}", ui::green("✓"), id);
+    }
+    for id in &warm_report.live {
+        println!("  {} kept live warm sandbox {}", ui::dim("·"), id);
+    }
+    for e in report.errors.iter().chain(warm_report.errors.iter()) {
         ui::warn_line(e);
     }
-    if report.reaped.is_empty() && stale.is_empty() {
+    if report.reaped.is_empty()
+        && stale.is_empty()
+        && warm_report.reaped.is_empty()
+        && warm_report.orphaned_claims.is_empty()
+    {
         println!("  (no orphaned sandboxes)");
     }
     0

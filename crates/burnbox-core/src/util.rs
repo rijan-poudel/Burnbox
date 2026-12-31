@@ -699,6 +699,27 @@ pub fn is_safe_relative(path: &Path) -> bool {
         .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
 }
 
+/// Returns true if a process with `pid` currently exists. Shared by the CLI's
+/// run reaper and the warm-pool reaper (PID 0 never exists).
+pub fn pid_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // kill -0 probe on POSIX hosts.
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+}
+
 pub fn home_dir() -> Result<PathBuf, String> {
     std::env::var_os("HOME")
         .map(PathBuf::from)

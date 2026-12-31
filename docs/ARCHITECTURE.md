@@ -15,7 +15,8 @@ burnbox/
 │   │   ├── config.rs           # burnbox.toml loader (TOML subset) + built-in defaults
 │   │   ├── profiles.rs         # web, api, android, macos, interview, agent presets
 │   │   ├── router.rs           # target detection → tier + profile (overridable)
-│   │   ├── types.rs            # SandboxSpec, AuditReport, RunManifest, BackendCaps, Tier, …
+│   │   ├── procstream.rs       # line-buffered child streams with timeout + process-group kill
+│   │   ├── types.rs            # SandboxSpec, AuditReport, RunManifest, WarmManifest, BackendCaps, Tier, …
 │   │   └── util.rs             # SHA-256, JSON, POSIX ustar tar, CSPRNG tokens, sizes, atomic writes
 │   ├── burnbox-safety/         # the zero-trust boundary
 │   │   ├── sanitizer.rs        # one-way secret-stripping tar stream + .git/config scrubber
@@ -25,8 +26,8 @@ burnbox/
 │   │   └── pull.rs             # SHA-256 diff, baseline conflict check, backup, undo
 │   ├── burnbox-net/            # userspace networking & capability egress
 │   │   ├── egress.rs           # HTTP/CONNECT proxy: token, CIDR/DNS-rebind block, GET vs upload
-│   │   ├── portmap.rs          # host 127.0.0.1 auto-proxy + busy-port fallback
-│   │   └── portwatch.rs        # /proc/net/tcp{,6} listener parser + polling watcher
+│   │   ├── portmap.rs          # host 127.0.0.1 auto-proxy (blocking accept + wake-on-stop)
+│   │   └── portwatch.rs        # /proc/net/tcp{,6} parser + polling watcher + streaming diff watcher
 │   ├── burnbox-backend/        # hypervisor-neutral trait + Phase 1 drivers
 │   │   ├── traits.rs           # HypervisorBackend trait + InstanceHandle + BackendCaps
 │   │   ├── mock.rs             # deterministic in-memory backend (dry-run & tests)
@@ -38,6 +39,8 @@ burnbox/
 │       ├── setup.rs            # `burnbox setup`: the one explicit brew/sudo/tart-clone path
 │       ├── state.rs            # PID-locked manifests + orphan reaper
 │       ├── doctor.rs           # environment diagnostics
+│       ├── warm.rs             # `burnbox warm`: pooled pre-booted Linux clones (atomic claim, gc)
+│       ├── bench.rs            # `burnbox bench`: measured cold vs warm latency + proxy round-trip
 │       ├── mcp.rs              # `burnbox mcp`: JSON-RPC 2.0 over stdio (7 tools, guardrails)
 │       ├── ui.rs               # colored receipt, port lines, NO_COLOR-aware
 │       └── workdirs.rs         # mirror/baseline helpers
@@ -71,6 +74,8 @@ sanitized tar + SanitizeReport
    ▼  burnbox-safety::audit        (evaluate PASS/WARN/FAIL against BackendCaps + prereqs)
 AuditReport ──► printed receipt; FAIL ⇒ refuse to boot (fail closed)
    │
+   ▼  burnbox-cli::warm            (optional fast path: atomic rename claim of a pooled VM)
+   │  claim → adopt the running clone; else create_instance → start
    ▼  burnbox-backend::HypervisorBackend
 create_instance → start → sync_in(tar) → [exec | launch + watch ports] → stop → destroy
                                          │
@@ -110,6 +115,11 @@ pub trait HypervisorBackend: Send + Sync {
 router and audit read `caps()` to degrade gracefully with **one clear sentence**
 instead of a cryptic crash. No backend duplicates lifecycle logic; they only
 implement these methods.
+
+Two trait methods have defaults so a backend opts in only where it makes sense:
+`exec_stream` (line-buffered long-lived `tart exec`, used by the streaming port
+watcher) and `adopt_warm` (registers an already-running pooled clone as an
+instance — the mock backend uses it so the warm claim path is testable).
 
 `spawn` runs a long-running guest command whose output streams to the terminal
 (the interactive `burnbox run` path: `--cmd` or an auto-detected `package.json`
@@ -155,8 +165,17 @@ fails closed with the exact SUID fix, absent names
 - `run.rs` installs `SIGINT`/`SIGTERM`/`SIGHUP` handlers that set an atomic flag; the
   wait loop notices and runs cleanup, and a `CleanupGuard` `Drop` impl is the backstop.
 - Non-`--keep` runs stop + destroy the sandbox and remove the manifest + workdir.
-- `burnbox gc` reaps manifests whose PID is dead and removes stale run dirs, **never**
-  touching base images.
+- `burnbox gc` reaps manifests whose PID is dead (deleting their VM by the
+  recorded `vm_name`, which a claimed warm clone keeps), removes stale run dirs,
+  and reaps dead warm-pool entries plus orphaned claim markers — **never**
+  touching base images (`is_protected_base` is checked before every delete).
+- Warm pool state lives at `~/.burnbox/state/warm/<warm-id>.json`. A claim is a
+  single `fs::rename(<id>.json → warm-<id>.claimed.<claimer-pid>)`: exactly one
+  run can win, and a crashed claimer leaves a self-describing marker whose dead
+  pid `gc` uses to delete the VM. A claim only ever matches a live clone of the
+  same tier/backend and net posture (`--net none` never gets an online clone).
+  A claimed clone is never renamed (tart cannot safely rename a running VM);
+  the run adopts it by name and still auto-burns it on exit.
 - `burnbox mcp` reuses the same manifest/signal/CleanupGuard machinery: the
   server records every sandbox it creates and burns it on stdin EOF and on
   SIGINT/SIGTERM, and its `run` tool shells out to `burnbox run --exec` so the
@@ -180,3 +199,13 @@ Shipped since the Phase 1 tag:
   to coding agents, with MCP-only guardrails (no host mounts, no LAN exposure,
   a concurrent-sandbox cap, an exec timeout, preview-only `pull`, burn on
   EOF/SIGTERM).
+- Warm VM pool (`burnbox warm`, `crates/burnbox-cli/src/warm.rs`) + the
+  automatic claim fast path in `burnbox run` (one atomic rename, `[fast] claimed
+  warm VM … in Nms`, still auto-burned), `--timings`, `--no-warm`, and
+  `burnbox bench` (measured per-phase cold/warm latency + localhost proxy
+  round-trip).
+- Streaming port watch: ONE persistent `tart exec` printing
+  `/proc/net/tcp{,6}` diffs every 250 ms (`StreamingPortWatcher`), with
+  reconnect on drop and automatic fallback to the polling watcher. `PortMap`
+  accepts with a blocking accept and wakes on `stop()`, removing the 20 ms poll
+  delay from every idle proxied request.

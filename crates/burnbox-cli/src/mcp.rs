@@ -476,6 +476,8 @@ impl McpServer {
             include_deps: run_req.include_deps,
             expose_lan: false, // guardrail: MCP never exposes LAN
             fast: run_req.fast,
+            timings: false,
+            no_warm: false,
         };
         let started = Instant::now();
         if run_args.dry_run {
@@ -1794,6 +1796,7 @@ mod tests {
             forwarded_ports: vec![],
             egress_token: "tok".into(),
             parent: None,
+            vm_name: None,
         }
     }
 
@@ -1825,6 +1828,7 @@ mod tests {
             forwarded_ports: vec![],
             egress_token: "tok".into(),
             parent: None,
+            vm_name: None,
         };
         fs::create_dir_all(workdir.clone()).unwrap();
         fs::write(workdir.join("bb-pull-preview.json"), "").unwrap();
@@ -1900,6 +1904,7 @@ mod tests {
             forwarded_ports: vec![],
             egress_token: "tok".into(),
             parent: None,
+            vm_name: None,
         };
         let prev = std::env::var_os("BURNBOX_HOME");
         std::env::set_var("BURNBOX_HOME", &home);
@@ -1967,6 +1972,7 @@ mod tests {
             forwarded_ports: vec![],
             egress_token: "tok".into(),
             parent: None,
+            vm_name: None,
         };
         let prev = std::env::var_os("BURNBOX_HOME");
         std::env::set_var("BURNBOX_HOME", &home);

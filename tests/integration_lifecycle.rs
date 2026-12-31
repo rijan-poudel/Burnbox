@@ -1132,6 +1132,310 @@ fn cli_run_accepts_exec_and_returns_command_exit_code() {
 }
 
 // ---------------------------------------------------------------------------
+// 11b. Round 7: warm pool lifecycle, --timings, streaming portwatch diffing
+// ---------------------------------------------------------------------------
+
+/// A warm manifest on disk exactly as `burnbox warm` writes it (mock backend,
+/// which `warm_vm_alive` treats as live because no VM is involved).
+fn write_warm_manifest(home: &Path, id: &str, net: &str) -> PathBuf {
+    let dir = home.join("state").join("warm");
+    fs::create_dir_all(&dir).unwrap();
+    let workdir = dir.join(id);
+    fs::create_dir_all(&workdir).unwrap();
+    let json = format!(
+        r#"{{"id":"{id}","tier":"linux","backend":"mock","net":"{net}","pid":{},"created_at":"2026-01-01T00:00:00Z","status":"ready","workdir":"{}","claimed_by":null,"vm":"burnbox-{id}"}}"#,
+        std::process::id(),
+        workdir.display()
+    );
+    let p = dir.join(format!("{id}.json"));
+    fs::write(&p, json).unwrap();
+    p
+}
+
+#[test]
+fn cli_warm_creates_pool_and_run_claims_it_fast_then_burns_it() {
+    let home = unique_tmp("warm-claim-home");
+    // 1. `burnbox warm --count 1` pre-boots (mock) a Linux clone.
+    let out = Command::new(burnbox_bin())
+        .args(["warm", "--count", "1", "--tier", "linux"])
+        .env("BURNBOX_HOME", &home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let wout = String::from_utf8_lossy(&out.stdout);
+    let werr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "warm failed: stdout={wout} stderr={werr}");
+    let warm_dir = home.join("state").join("warm");
+    let manifests: Vec<_> = fs::read_dir(&warm_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+        .collect();
+    assert_eq!(manifests.len(), 1, "warm --count 1 must leave exactly 1 manifest: {wout}");
+    let pool_id = manifests[0]
+        .path()
+        .file_stem()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(pool_id.starts_with("warm-"), "{pool_id}");
+
+    // 2. `burnbox ls` recognizes the warm VM (never reported as a leak).
+    let ls = Command::new(burnbox_bin())
+        .args(["ls"])
+        .env("BURNBOX_HOME", &home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let lsout = String::from_utf8_lossy(&ls.stdout);
+    assert!(lsout.contains(&pool_id), "ls must list warm VM {pool_id}: {lsout}");
+    assert!(lsout.contains("burnbox-warm-"), "ls must show warm VM name: {lsout}");
+
+    // 3. `burnbox run --tier linux --exec --timings` claims it, reports the
+    //    warm path + exact phase timings, and burns it on exit.
+    let out = Command::new(burnbox_bin())
+        .args([
+            "run",
+            fixture_dir().to_str().unwrap(),
+            "--tier",
+            "linux",
+            "--net",
+            "allowlist",
+            "--exec",
+            "echo hi",
+            "--timings",
+        ])
+        .env("BURNBOX_HOME", &home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(
+        stdout.contains("[fast] claimed warm VM"),
+        "warm claim must be announced: {stdout}"
+    );
+    assert!(stdout.contains(&pool_id), "claimed the prepared pool VM: {stdout}");
+    for label in ["timings (ms):", "audit", "clone/claim", "boot/ready", "sync_in", "first_exec", "burn", "total", "path"] {
+        assert!(stdout.contains(label), "--timings must print {label}: {stdout}");
+    }
+    assert!(stdout.contains("path         warm"), "path must be warm: {stdout}");
+    assert!(stdout.contains("hi"), "exec output: {stdout}");
+
+    // 4. Nothing leaks: pool manifest gone (claimed), no run manifests, no markers.
+    let left: Vec<_> = fs::read_dir(&warm_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.ends_with(".json") || n.contains(".claimed."))
+        .collect();
+    assert!(left.is_empty(), "warm pool must be empty after claim+burn: {left:?}");
+    let runs: Vec<_> = fs::read_dir(home.join("state").join("runs"))
+        .map(|rd| rd.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json")).collect())
+        .unwrap_or_default();
+    assert!(runs.is_empty(), "exec path leaves no run manifests: {runs:?}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cli_no_warm_flag_forces_a_cold_boot_and_leaves_the_pool_alone() {
+    let home = unique_tmp("nowarm-home");
+    let manifest = write_warm_manifest(&home, "warm-feedface", "allowlist");
+    let out = Command::new(burnbox_bin())
+        .args([
+            "run",
+            fixture_dir().to_str().unwrap(),
+            "--tier",
+            "linux",
+            "--net",
+            "allowlist",
+            "--exec",
+            "echo cold",
+            "--timings",
+            "--no-warm",
+        ])
+        .env("BURNBOX_HOME", &home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    assert!(!stdout.contains("[fast]"), "--no-warm must never claim: {stdout}");
+    assert!(stdout.contains("path         cold"), "path must be cold: {stdout}");
+    assert!(stdout.contains("cold"), "exec ran: {stdout}");
+    assert!(manifest.is_file(), "--no-warm must leave the warm pool untouched");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cli_warm_net_posture_is_respected_and_gc_reaps_warm_state() {
+    let home = unique_tmp("warm-net-home");
+    // An online (allowlist) warm VM must NOT be handed to an offline run.
+    let online = write_warm_manifest(&home, "warm-0nline00", "allowlist");
+    let out = Command::new(burnbox_bin())
+        .args([
+            "run",
+            fixture_dir().to_str().unwrap(),
+            "--tier",
+            "linux",
+            "--net",
+            "none",
+            "--exec",
+            "echo offline",
+            "--timings",
+        ])
+        .env("BURNBOX_HOME", &home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "stdout={stdout}");
+    assert!(!stdout.contains("[fast]"), "offline run must not claim an online warm VM: {stdout}");
+    assert!(stdout.contains("path         cold"), "{stdout}");
+    assert!(online.is_file(), "online warm VM must survive an offline miss");
+
+    // A dead claimer marker (pid 0 is never alive) + a dead warm manifest:
+    // `burnbox gc` deletes both and says so.
+    let wdir = home.join("state").join("warm");
+    let marker = wdir.join("warm-0nline00.claimed.0");
+    fs::rename(&online, &marker).unwrap();
+    let dead = write_warm_manifest(&home, "warm-dead0000", "none");
+    // An entry that never finished booting is not live, so gc reaps it.
+    let text = fs::read_to_string(&dead).unwrap().replace("\"ready\"", "\"booting\"");
+    fs::write(&dead, &text).unwrap();
+    let out = Command::new(burnbox_bin())
+        .args(["gc"])
+        .env("BURNBOX_HOME", &home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let gout = String::from_utf8_lossy(&out.stdout);
+    let gerr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={gout} stderr={gerr}");
+    assert!(gout.contains("warm-0nline00"), "gc must reap the orphaned claim: {gout}");
+    assert!(gout.contains("warm-dead0000"), "gc must reap the still-booting warm entry: {gout}");
+    assert!(!marker.exists(), "orphaned claim marker must be removed");
+    assert!(!dead.exists(), "booting warm manifest must be removed");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn streaming_portwatch_frames_produce_open_and_close_diffs() {
+    use burnbox_net::portwatch::{StreamParser, STREAM_PORTS_BEGIN, STREAM_PORTS_END};
+
+    // One `/proc/net/tcp` row with a LISTEN socket on `port` (hex, big-endian).
+    fn row(port: u16) -> String {
+        format!(
+            "   0: 00000000:{:04X} 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0000000000000000 100 0 0 10 0",
+            port
+        )
+    }
+    // Feeds a whole frame line by line; Some(ports) on the end sentinel.
+    fn feed_frame(p: &mut StreamParser, ports: &[u16]) -> Option<Vec<u16>> {
+        assert!(p.feed(STREAM_PORTS_BEGIN, &[]).is_none());
+        for &port in ports {
+            assert!(p.feed(&row(port), &[]).is_none());
+        }
+        p.feed(STREAM_PORTS_END, &[])
+    }
+
+    let mut p = StreamParser::new();
+    // First frame: LISTEN 8080.
+    assert_eq!(feed_frame(&mut p, &[8080]), Some(vec![8080]));
+    // Same frame again: same set (the caller diffs; steady state is silent).
+    assert_eq!(feed_frame(&mut p, &[8080]), Some(vec![8080]));
+    // Port moved: 8080 gone, 9000 up; the set is sorted and deduped.
+    assert_eq!(feed_frame(&mut p, &[9000, 8080, 9000]), Some(vec![8080, 9000]));
+    let ports = feed_frame(&mut p, &[9000, 5353]).unwrap();
+    assert_eq!(ports, vec![5353, 9000]);
+
+    // Lines outside a frame (guest-agent noise) are ignored.
+    assert!(p.feed("some unrelated chatter", &[]).is_none());
+
+    // A frame with no listeners yields an empty set (everything closed).
+    assert_eq!(feed_frame(&mut p, &[]), Some(vec![]));
+
+    // Frames counter tracks completed frames only.
+    assert_eq!(p.frames, 5);
+}
+
+#[test]
+fn streaming_portwatch_parses_proc_net_tcp_v4_and_v6() {
+    use burnbox_net::portwatch::parse_proc_net_tcp;
+    // /proc/net/tcp layout: state 0A = LISTEN, the port is hex in host order.
+    let sample = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1 0000000000000000 100 0 0 10 0
+   1: 00000000:01BB 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12346 1 0000000000000000 100 0 0 10 0
+   2: 0100007F:1F91 0100007F:1F90 01 00000000:00000000 00:00000000 00000000  1000        0 12347 1 0000000000000000 100 0 0 10 0
+";
+    let mut ports = parse_proc_net_tcp(sample, &[]);
+    ports.sort_unstable();
+    // 0x1F90 = 8080, 0x01BB = 443; the ESTABLISHED (state 01) row is not a listener.
+    assert_eq!(ports, vec![443, 8080]);
+    // The ignore list filters before returning.
+    assert_eq!(parse_proc_net_tcp(sample, &[443]), vec![8080]);
+    // IPv6 listeners (tcp6 has the same shape, 32-hex addresses) parse too.
+    let v6 = "  sl  local_address remote_address st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 00000000000000000000000000000000:1A0B 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 555 1 0000000000000000 100 0 0 10 0\n";
+    // 0x1A0B = 6667
+    assert_eq!(parse_proc_net_tcp(v6, &[]), vec![6667]);
+}
+
+#[test]
+fn portmap_idle_roundtrip_is_not_poll_delayed() {
+    // Guards the round-7 fix: each forward used to be accepted by a 20 ms
+    // non-blocking poll loop, so an idle first request paid ~20 ms. With a
+    // blocking accept (+ a self-connect wake on stop) it must be far below that.
+    let guest = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let guest_port = guest.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for stream in guest.incoming() {
+            let mut s = match stream {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let mut buf = [0u8; 16];
+            if let Ok(n) = s.read(&mut buf) {
+                let _ = s.write_all(&buf[..n]);
+            }
+        }
+    });
+    let map = PortMap::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let fwd = map
+        .forward(guest_port, None, std::sync::Arc::new(LoopbackBridge))
+        .unwrap();
+    // Let the accept loop reach its blocking accept.
+    thread::sleep(Duration::from_millis(20));
+
+    let t = Instant::now();
+    let mut client = TcpStream::connect(fwd.host_addr).unwrap();
+    client.write_all(b"ping").unwrap();
+    let mut buf = [0u8; 4];
+    client.read_exact(&mut buf).unwrap();
+    let ms = t.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(&buf, b"ping");
+    assert!(
+        ms < 15.0,
+        "idle proxied round-trip took {ms:.2} ms — the 20 ms poll delay is back"
+    );
+    // stop() must wake the blocked accept and clear the table.
+    map.stop();
+    assert!(
+        map.forwarded_ports().is_empty(),
+        "stop must clear forwards"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 12. Tart driver argv regression (fake `tart` shim; no VM needed)
 // ---------------------------------------------------------------------------
 

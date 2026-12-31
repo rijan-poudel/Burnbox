@@ -18,6 +18,8 @@ pub enum Command {
     Gc,
     Mcp(McpArgs),
     McpHelp,
+    Warm(WarmArgs),
+    Bench(BenchArgs),
     Help,
 }
 
@@ -46,6 +48,10 @@ pub struct RunArgs {
     pub include_deps: bool,
     pub expose_lan: bool,
     pub fast: bool,
+    /// Print a per-phase millisecond breakdown of this run.
+    pub timings: bool,
+    /// Never claim a warm sandbox (always cold-boot).
+    pub no_warm: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -94,6 +100,35 @@ pub struct McpArgs {
     pub exec_timeout_secs: Option<u64>,
 }
 
+/// `burnbox warm`: keep a pre-booted Linux clone ready for `burnbox run`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmArgs {
+    pub count: usize,
+    pub stop: bool,
+    pub net: NetMode,
+    /// `--tier` accepted for symmetry; only `linux` is poolable in Phase 1.
+    pub tier: Option<Tier>,
+}
+
+impl Default for WarmArgs {
+    fn default() -> Self {
+        Self {
+            count: 1,
+            stop: false,
+            net: NetMode::Allowlist,
+            tier: None,
+        }
+    }
+}
+
+/// `burnbox bench`: measured cold-vs-warm latency and proxy round-trip.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BenchArgs {
+    pub tier: Option<Tier>,
+    /// Use the existing warm pool if present (never builds one implicitly).
+    pub warm: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BurnArgs {
     pub run_id: Option<String>,
@@ -125,6 +160,9 @@ USAGE:
     burnbox mcp [--max-sandboxes N] [--exec-timeout SECS]
                                         MCP server (JSON-RPC 2.0 over stdio) exposing
                                         audit, run, diff, pull, ports, ls, burn to agents
+    burnbox warm [--count N] [--stop]   Keep N pre-booted, clean, offline Linux clones ready
+                                        so `burnbox run` claims one in under a second
+    burnbox bench [--tier lite|linux]   Measured cold vs warm latency and proxy round-trip
     burnbox help | --help | --version
 
 RUN OPTIONS:
@@ -148,12 +186,28 @@ RUN OPTIONS:
     --include-deps                      Include node_modules/target/.venv in the sync
     --expose-lan                        Bind port proxies on 0.0.0.0 (default: 127.0.0.1 only)
     --fast                              Prefer Tier 1 lite for a single script
+    --timings                           Print per-phase milliseconds: audit, claim/boot,
+                                        sync_in, first_exec, burn
+    --no-warm                           Never claim a warm sandbox (always cold-boot)
 
 MCP SERVER (`burnbox mcp`) — JSON-RPC 2.0 over stdio, newline-delimited:
     tools: audit, run, diff, pull, ports, ls, burn
     --max-sandboxes N                   Concurrent live sandbox cap (default 2, min 1)
     --exec-timeout SECS                 Wall-clock timeout for `run` (default 120, max 600)
     See `burnbox mcp --help` for the tool list, guardrails and client config.
+
+WARM POOL (`burnbox warm`) — pre-booted Linux clones claimed by `burnbox run`:
+    --count N                           Keep N warm sandboxes (default 1)
+    --net allowlist|nat|none            Net posture to boot the warm VM with (default allowlist)
+    --stop                              Stop + delete every warm sandbox and orphaned claims
+    A warm VM is a zero-mount, empty-workspace clone (`burnbox-warm-<hex>`) that
+    never receives host files or secrets. `run --tier linux` claims a matching one
+    automatically (logged as `[fast] claimed warm VM in Nms`); it then auto-burns
+    on exit like any other sandbox. `burnbox ls` and `burnbox gc` know about them.
+
+BENCH (`burnbox bench`) — measured, not estimated:
+    --tier lite|linux                   Tier to measure (default: lite on Linux, linux on macOS)
+    --warm                              Claim an existing warm VM instead of building one
 ";
 
 fn needs_value(flag: &str, args: &[String], i: &mut usize) -> Result<String, String> {
@@ -203,6 +257,8 @@ pub fn parse(argv: &[String]) -> Result<Command, String> {
         "undo" => Ok(Command::Undo(rest.first().cloned())),
         "burn" => parse_burn(rest).map(Command::Burn),
         "gc" | "reap" => Ok(Command::Gc),
+        "warm" => parse_warm(rest).map(Command::Warm),
+        "bench" => parse_bench(rest).map(Command::Bench),
         "mcp" => {
             if rest.iter().any(|a| a == "--help" || a == "-h") {
                 Ok(Command::McpHelp)
@@ -272,6 +328,8 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--expose-lan" => out.expose_lan = true,
             "--fast" => out.fast = true,
             "--no-fast" => out.fast = false,
+            "--timings" => out.timings = true,
+            "--no-warm" => out.no_warm = true,
             "--danger-mount-rw" | "--mount-rw" => {
                 return Err(
                     "--danger-mount-rw is refused: Burnbox never mounts host directories — \
@@ -439,6 +497,75 @@ fn parse_burn(args: &[String]) -> Result<BurnArgs, String> {
     Ok(out)
 }
 
+fn parse_warm(args: &[String]) -> Result<WarmArgs, String> {
+    let mut out = WarmArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (arg, None),
+        };
+        let mut take = |flag: &str| -> Result<String, String> {
+            if let Some(v) = inline_value.clone() {
+                Ok(v)
+            } else {
+                needs_value(flag, args, &mut i)
+            }
+        };
+        match flag {
+            "--count" | "-n" => {
+                let v = take("--count")?;
+                let n: usize = v
+                    .parse()
+                    .map_err(|_| format!("invalid --count '{v}' (expected 1-8)"))?;
+                if n == 0 || n > 8 {
+                    return Err("--count must be between 1 and 8".into());
+                }
+                out.count = n;
+            }
+            "--stop" => out.stop = true,
+            "--net" => out.net = take("--net")?.parse::<NetMode>()?,
+            "--tier" => out.tier = Some(take("--tier")?.parse::<Tier>()?),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown warm option '{other}'"));
+            }
+            other => return Err(format!("unexpected warm argument '{other}'")),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn parse_bench(args: &[String]) -> Result<BenchArgs, String> {
+    let mut out = BenchArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (arg, None),
+        };
+        let mut take = |flag: &str| -> Result<String, String> {
+            if let Some(v) = inline_value.clone() {
+                Ok(v)
+            } else {
+                needs_value(flag, args, &mut i)
+            }
+        };
+        match flag {
+            "--tier" => out.tier = Some(take("--tier")?.parse::<Tier>()?),
+            "--warm" => out.warm = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown bench option '{other}'"));
+            }
+            other => return Err(format!("unexpected bench argument '{other}'")),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
 pub const MCP_HELP_TEXT: &str = "\
 burnbox mcp — Model Context Protocol server (JSON-RPC 2.0 over stdio, newline-delimited)
 
@@ -576,6 +703,63 @@ mod tests {
         assert!(s.confirm);
         assert!(parse(&v(&["setup", "--tier", "windows"])).is_err());
         assert!(parse(&v(&["setup", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn parses_warm_and_bench_and_timings() {
+        let Command::Warm(w) = parse(&v(&["warm"])).unwrap() else {
+            panic!("expected warm");
+        };
+        assert_eq!(w.count, 1);
+        assert!(!w.stop);
+        assert_eq!(w.net, NetMode::Allowlist);
+        let Command::Warm(w) = parse(&v(&["warm", "--count", "3", "--net", "none"])).unwrap() else {
+            panic!("expected warm");
+        };
+        assert_eq!(w.count, 3);
+        assert_eq!(w.net, NetMode::None);
+        let Command::Warm(w) = parse(&v(&["warm", "--stop"])).unwrap() else {
+            panic!("expected warm");
+        };
+        assert!(w.stop);
+        assert!(parse(&v(&["warm", "--count", "0"])).is_err());
+        assert!(parse(&v(&["warm", "--count", "99"])).is_err());
+        assert!(parse(&v(&["warm", "--bogus"])).is_err());
+        let Command::Bench(b) = parse(&v(&["bench"])).unwrap() else {
+            panic!("expected bench");
+        };
+        assert_eq!(b.tier, None);
+        assert!(!b.warm);
+        let Command::Bench(b) = parse(&v(&["bench", "--tier", "linux", "--warm"])).unwrap() else {
+            panic!("expected bench");
+        };
+        assert_eq!(b.tier, Some(Tier::Linux));
+        assert!(b.warm);
+        assert!(parse(&v(&["bench", "--tier", "nope"])).is_err());
+        let Command::Run(r) = parse(&v(&["run", ".", "--timings", "--no-warm"])).unwrap() else {
+            panic!("expected run");
+        };
+        assert!(r.timings);
+        assert!(r.no_warm);
+        let Command::Run(r) = parse(&v(&["run", "."])).unwrap() else {
+            panic!("expected run");
+        };
+        assert!(!r.timings);
+        assert!(!r.no_warm);
+    }
+
+    #[test]
+    fn help_text_documents_warm_bench_and_timings() {
+        for needle in [
+            "burnbox warm",
+            "burnbox bench",
+            "--timings",
+            "--no-warm",
+            "WARM POOL",
+            "BENCH",
+        ] {
+            assert!(HELP_TEXT.contains(needle), "help text must mention {needle}");
+        }
     }
 
     #[test]

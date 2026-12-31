@@ -14,24 +14,10 @@ pub struct ReapReport {
     pub errors: Vec<String>,
 }
 
-/// Returns true if a process with `pid` currently exists.
+/// Returns true if a process with `pid` currently exists (shared with the
+/// warm-pool reaper in `burnbox_core::util`).
 pub fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // kill -0 probe on POSIX hosts.
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
+    burnbox_core::util::pid_alive(pid)
 }
 
 pub fn state_dir() -> Result<PathBuf, String> {
@@ -129,7 +115,25 @@ pub fn reap() -> Result<ReapReport, String> {
             report.skipped_live.push(m.id);
             continue;
         }
-        // Dead or kept-stale run: remove its runtime directory if it is under state/runs.
+        // Dead or kept-stale run: its VM is now an orphan (a kept sandbox that
+        // was never burned, or a CLI that crashed). Delete the VM by its
+        // recorded name — a claimed warm VM keeps `burnbox-warm-<hex>` — but
+        // never a base image.
+        if m.backend == "tart" {
+            let vm = m.vm_name();
+            if burnbox_backend::is_protected_base(&vm, &burnbox_core::Config::builtin()) {
+                report
+                    .errors
+                    .push(format!("refusing to delete protected base image '{vm}'"));
+            } else if let Err(e) = crate::warm::stop_and_delete_vm(&vm) {
+                // Deleting a VM that is already gone is not an error worth
+                // failing gc over; surface it as a note.
+                if !e.contains("not found") && !e.contains("does not exist") {
+                    report.errors.push(format!("{vm}: {e}"));
+                }
+            }
+        }
+        // Remove its runtime directory if it is under state/runs.
         let runs_root = state_dir()?;
         if m.workdir.starts_with(&runs_root) && m.workdir != runs_root {
             if let Err(e) = burnbox_safety::safefs::remove_under(&runs_root, &m.workdir) {
@@ -186,6 +190,7 @@ pub fn test_manifest(id: &str, pid: u32, status: RunStatus) -> RunManifest {
         forwarded_ports: vec![],
         egress_token: "tok".into(),
         parent: None,
+        vm_name: None,
     }
 }
 

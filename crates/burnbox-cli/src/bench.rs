@@ -1,0 +1,381 @@
+//! `burnbox bench`: measured latency, never estimates.
+//!
+//! Reports:
+//!
+//! * **cold**: a fresh sandbox's audit → clone → boot/ready → sync → exec →
+//!   burn, each phase timed with `Instant`.
+//! * **warm** (when the pool has a claimable VM and `--warm` is passed, or a
+//!   warm VM exists while benchmarking the linux tier): the same measurement
+//!   where `clone/claim` is the warm-pool claim (normally a few milliseconds).
+//! * **localhost proxy round-trip**: a host loopback TCP echo server reached
+//!   through `burnbox_net::portmap::PortMap` — the same auto-forwarding proxy
+//!   path a `burnbox run --open` session uses — timed with a real HTTP GET.
+//!
+//! Everything is executed. If a tier cannot run here (no Tart on Linux, no
+//! bwrap offline, no warm pool), bench says so and measures only what it can.
+
+use crate::cli::BenchArgs;
+use crate::ui;
+use burnbox_backend::traits::HypervisorBackend;
+use burnbox_backend::{backend_for, MockBackend};
+use burnbox_core::types::{NetMode, Profile, Tier};
+use burnbox_core::Config;
+use burnbox_net::portmap::{LoopbackBridge, PortMap};
+use std::io::{Read, Write};
+use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// One measured phase, in whole milliseconds.
+#[derive(Debug, Clone, Default)]
+pub struct Phase {
+    pub label: &'static str,
+    pub ms: u128,
+}
+
+/// A complete cold (or warm) measurement.
+#[derive(Debug, Clone, Default)]
+pub struct RunBench {
+    pub path: &'static str,
+    pub tier: String,
+    pub phases: Vec<Phase>,
+}
+
+impl RunBench {
+    pub fn total_ms(&self) -> u128 {
+        self.phases.iter().map(|p| p.ms).sum()
+    }
+}
+
+/// Renders one measurement line per phase; greppable and stable.
+pub fn render_run(b: &RunBench) -> String {
+    use std::fmt::Write as FmtWrite;
+    let mut out = String::new();
+    let _ = writeln!(out, "  {} ({})", b.path, b.tier);
+    for p in &b.phases {
+        let _ = writeln!(out, "    {:<20} {:>7} ms", p.label, p.ms);
+    }
+    let _ = writeln!(out, "    {:<20} {:>7} ms", "total", b.total_ms());
+    out
+}
+
+/// Measures one `exec` round-trip against `backend` for its tier.
+fn exec_once(
+    backend: &Arc<dyn HypervisorBackend>,
+    handle: &burnbox_backend::traits::InstanceHandle,
+) -> (u128, i32) {
+    let t = Instant::now();
+    let code = backend
+        .exec(handle, "true", &[], "/workspace")
+        .map(|r| r.exit_code)
+        .unwrap_or(1);
+    (t.elapsed().as_millis(), code)
+}
+
+/// Benchmark a cold sandbox on `tier` (mock backend when `BURNBOX_USE_MOCK=1`).
+pub fn bench_run(tier: Tier, warm_path: bool, config: &Config) -> Result<RunBench, String> {
+    let mock = std::env::var("BURNBOX_USE_MOCK").ok().as_deref() == Some("1");
+    let backend: Arc<dyn HypervisorBackend> = if mock {
+        Arc::new(MockBackend::new())
+    } else {
+        backend_for(tier)
+    };
+    if !mock {
+        let probe = burnbox_core::build_spec(
+            "bb-bench-probe".into(),
+            PathBuf::new(),
+            tier,
+            Profile::Agent,
+            config,
+            Some(NetMode::None),
+            vec![],
+            vec![],
+            false,
+            Some(false),
+            None,
+            None,
+            None,
+            vec![],
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            vec![],
+            None,
+            None,
+        );
+        let prereqs = backend.check_prereqs(&probe, config);
+        if !prereqs.ok {
+            return Err(format!(
+                "tier {} is not ready on this host: {}",
+                tier.as_str(),
+                prereqs
+                    .missing
+                    .join("; ")
+            ));
+        }
+    }
+    let id = format!("bb-bench-{}", std::process::id());
+    let workdir = burnbox_core::types::default_workdir(&id)?;
+    let mut phases: Vec<Phase> = Vec::new();
+
+    let t = Instant::now();
+    let spec = burnbox_core::build_spec(
+        id.clone(),
+        PathBuf::new(),
+        tier,
+        Profile::Agent,
+        config,
+        Some(NetMode::None),
+        vec![],
+        vec![],
+        false,
+        Some(false),
+        None,
+        None,
+        None,
+        vec![],
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        vec![],
+        None,
+        None,
+    );
+    phases.push(Phase { label: "audit (plan)", ms: t.elapsed().as_millis() });
+
+    // Warm claim, if asked and available.
+    let mut claimed = None;
+    let t = Instant::now();
+    if warm_path {
+        if mock {
+            // The deterministic mock backend is in-process: "claiming" a warm
+            // VM is `adopt_warm` on a fresh handle (no VM was ever booted).
+            if let Ok(h) = backend.create_instance(&spec, config) {
+                let _ = backend.adopt_warm(&h);
+                phases.push(Phase {
+                    label: "claim (warm)",
+                    ms: t.elapsed().as_millis(),
+                });
+                phases.push(Phase { label: "boot/ready", ms: 0 });
+                phases.push(Phase { label: "sync_in (empty)", ms: 0 });
+                let (exec_ms, _code) = exec_once(&backend, &h);
+                phases.push(Phase { label: "exec #1", ms: exec_ms });
+                let t2 = Instant::now();
+                let _ = backend.destroy(&h);
+                phases.push(Phase { label: "burn", ms: t2.elapsed().as_millis() });
+                let _ = std::fs::remove_dir_all(&workdir);
+                return Ok(RunBench {
+                    path: "warm",
+                    tier: tier.as_str().into(),
+                    phases,
+                });
+            }
+        } else {
+            claimed = crate::warm::try_claim(&id, tier, spec.net_mode, backend.id());
+        }
+        if claimed.is_none() {
+            phases.push(Phase { label: "claim (miss)", ms: t.elapsed().as_millis() });
+        }
+    }
+    let handle = if let Some(c) = &claimed {
+        phases.push(Phase { label: "claim (warm)", ms: t.elapsed().as_millis() });
+        let mut meta = std::collections::BTreeMap::new();
+        meta.insert("workspace".into(), "/workspace".into());
+        meta.insert("warm_pool_id".into(), c.pool_id.clone());
+        burnbox_backend::traits::InstanceHandle {
+            id: id.clone(),
+            backend: backend.id().into(),
+            workdir: workdir.clone(),
+            vm_name: Some(format!("burnbox-{}", c.pool_id)),
+            pid: None,
+            guest_ip: c.guest_ip.parse().ok(),
+            meta,
+        }
+    } else {
+        let t = Instant::now();
+        let h = backend.create_instance(&spec, config)?;
+        phases.push(Phase { label: "clone/create", ms: t.elapsed().as_millis() });
+        h
+    };
+    let t = Instant::now();
+    if claimed.is_none() {
+        backend.start(&handle, &spec)?;
+    }
+    phases.push(Phase { label: "boot/ready", ms: t.elapsed().as_millis() });
+    let t = Instant::now();
+    backend.sync_in(&handle, b"")?;
+    phases.push(Phase { label: "sync_in (empty)", ms: t.elapsed().as_millis() });
+    let (exec_ms, _code) = exec_once(&backend, &handle);
+    phases.push(Phase { label: "exec #1", ms: exec_ms });
+    let t = Instant::now();
+    let _ = backend.stop(&handle);
+    let _ = backend.destroy(&handle);
+    phases.push(Phase { label: "burn", ms: t.elapsed().as_millis() });
+    if claimed.is_some() {
+        // The bench consumed the VM (claimed + burned): the run manifest path
+        // is not used here, so drop the claim marker directly.
+        if let Some(c) = &claimed {
+            crate::warm::finish_claim(&c.pool_id);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&workdir);
+    Ok(RunBench {
+        path: if claimed.is_some() { "warm" } else { "cold" },
+        tier: tier.as_str().into(),
+        phases,
+    })
+}
+
+/// Measures a real HTTP round-trip through the same `PortMap` proxy a
+/// `burnbox run --open` session uses: host `127.0.0.1:<proxy>` → guest echo
+/// server → response. Returns the median of `n` requests in milliseconds
+/// (floating point so sub-millisecond round-trips stay visible).
+pub fn proxy_roundtrip_ms(n: usize) -> Result<f64, String> {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
+    let guest_port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming().take(n.max(1)) {
+            let mut s = match stream {
+                Ok(s) => s,
+                Err(_) => break,
+            };
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf);
+            let body = "pong";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+            let _ = s.flush();
+        }
+    });
+    let map = PortMap::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let fwd = map.forward(guest_port, None, Arc::new(LoopbackBridge))?;
+    let addr = fwd.host_addr;
+    let mut samples: Vec<f64> = Vec::new();
+    for _ in 0..n.max(1) {
+        let t = Instant::now();
+        let mut client = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| e.to_string())?;
+        client
+            .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .map_err(|e| e.to_string())?;
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+        if !resp.ends_with("pong") {
+            map.stop();
+            return Err(format!("proxy round-trip returned unexpected body: {resp:?}"));
+        }
+        samples.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    map.stop();
+    let _ = server.join();
+    samples.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(samples[samples.len() / 2])
+}
+
+pub fn cmd_bench(args: &BenchArgs) -> i32 {
+    let config = Config::load().unwrap_or_else(|_| Config::builtin());
+    let tier = args.tier.unwrap_or(if cfg!(target_os = "macos") {
+        Tier::Linux
+    } else {
+        Tier::Lite
+    });
+    println!("{}", ui::bold("burnbox bench — measured latency"));
+    println!(
+        "  host: {}  backend: {}",
+        std::env::consts::OS,
+        if std::env::var("BURNBOX_USE_MOCK").ok().as_deref() == Some("1") {
+            "mock (BURNBOX_USE_MOCK=1)"
+        } else {
+            tier.backend_id()
+        }
+    );
+    println!();
+    let mut rc = 0;
+    // Warm path first when asked (or when the pool has a claimable VM).
+    let pool = crate::warm::list_warm();
+    let want_warm = args.warm || !pool.is_empty();
+    if want_warm && (tier == Tier::Linux || std::env::var("BURNBOX_USE_MOCK").ok().as_deref() == Some("1")) {
+        match bench_run(tier, true, &config) {
+            Ok(b) => {
+                if b.path == "warm" {
+                    print!("{}", render_run(&b));
+                } else {
+                    println!("  (no claimable warm VM for tier linux; skipped the warm path)");
+                }
+            }
+            Err(e) => {
+                ui::warn_line(&format!("warm bench: {e}"));
+            }
+        }
+    }
+    match bench_run(tier, false, &config) {
+        Ok(b) => print!("{}", render_run(&b)),
+        Err(e) => {
+            ui::warn_line(&format!("cold bench: {e}"));
+            rc = 1;
+        }
+    }
+    match proxy_roundtrip_ms(10) {
+        Ok(ms) => println!("  localhost proxy round-trip (median of 10): {ms:.2} ms"),
+        Err(e) => {
+            ui::warn_line(&format!("proxy round-trip: {e}"));
+            rc = 1;
+        }
+    }
+    rc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_roundtrip_is_measured_through_the_real_portmap() {
+        let ms = proxy_roundtrip_ms(5).expect("round-trip");
+        assert!((0.0..5000.0).contains(&ms), "unreasonable round-trip: {ms}ms");
+    }
+
+    #[test]
+    fn bench_run_on_the_mock_backend_reports_every_phase() {
+        // The mock backend needs no hypervisor, so this runs everywhere.
+        // Env is process-global: poll briefly if another test is flipping it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            std::env::set_var("BURNBOX_USE_MOCK", "1");
+            if std::env::var("BURNBOX_USE_MOCK").ok().as_deref() == Some("1") {
+                break;
+            }
+            let _ = Instant::now() > deadline;
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let cfg = Config::builtin();
+        let b = bench_run(Tier::Lite, false, &cfg).expect("bench");
+        let labels: Vec<&str> = b.phases.iter().map(|p| p.label).collect();
+        for want in [
+            "audit (plan)",
+            "clone/create",
+            "boot/ready",
+            "sync_in (empty)",
+            "exec #1",
+            "burn",
+        ] {
+            assert!(labels.contains(&want), "missing phase {want}: {labels:?}");
+        }
+        let text = render_run(&b);
+        assert!(text.contains("total"), "{text}");
+        assert!(text.contains("exec #1"), "{text}");
+        assert_eq!(b.path, "cold");
+    }
+}

@@ -417,6 +417,16 @@ burnbox run [target]                    Auto-route tier, audit, boot, auto-local
                                         (e.g. --cmd "npm run dev"); stays up until Ctrl-C.
                                         Auto-detected from package.json when omitted.
   --env KEY=VAL                         Pass an explicit safe env var
+  --timings                             Print a millisecond breakdown: audit, clone/claim,
+                                        boot/ready, sync_in, first_exec, burn
+  --no-warm                             Skip the warm pool and cold-boot even if one is ready
+
+burnbox warm [--count 1] [--stop]       Keep up to N pre-booted, clean, zero-mount Linux clones
+                                        ready so `burnbox run` starts in well under a second.
+                                        --stop burns the whole pool.
+burnbox bench [--tier lite|linux] [--warm]
+                                        Measure real cold vs warm latency per phase, plus the
+                                        localhost proxy round-trip in ms
 
 burnbox setup [--tier linux|macos|all]  One-time host setup: brew install Tart + Softnet,
                                         set Softnet's SUID bit (sudo), clone the base image.
@@ -424,17 +434,58 @@ burnbox setup [--tier linux|macos|all]  One-time host setup: brew install Tart +
 burnbox init [--tier linux|macos|all]   One-time base image setup with disk-size confirmation
 burnbox audit [target]                  Pre-flight PASS/WARN/FAIL security receipt
 burnbox doctor                          Check hardware, Apple Silicon gen, backends, disk, perms
-burnbox ls                              List active/kept sandboxes, base images, disk usage
+burnbox ls                              List active/kept sandboxes, the warm pool, base images, disk usage
 burnbox ports [run-id]                  Live forwarded localhost URLs
 burnbox diff [run-id]                   Unified diff of changes made inside the sandbox
 burnbox pull [run-id] [subpath]         Copy reviewed changes back (with lossless backup)
 burnbox undo [run-id]                   Lossless rollback of the last `burnbox pull`
 burnbox burn [run-id | --all]           Stop & delete ephemeral clones (protects base images)
-burnbox gc                              Reap orphaned/crashed sandboxes
+burnbox gc                              Reap orphaned/crashed sandboxes and dead warm VMs
 burnbox mcp [--max-sandboxes N] [--exec-timeout SECS]
                                         MCP server (JSON-RPC 2.0 over stdio) for coding agents:
                                         audit, run, diff, pull, ports, ls, burn
 ```
+
+---
+
+## Speed: warm pool, streaming port watch, `--timings` and `bench`
+
+Burnbox is built to feel instant on an Apple Silicon Mac without weakening a
+single isolation guarantee — no host `$HOME` mount, no secrets in a pooled
+sandbox, and every sandbox still auto-burns on exit.
+
+```sh
+burnbox warm                          # pre-boot 1 clean, zero-mount Linux clone
+burnbox run . --timings               # claim it in ~0 ms, then print where the ms went
+burnbox bench --tier linux --warm     # measured cold vs warm latency, phase by phase
+```
+
+**Warm VM pool (`burnbox warm`).** One clean, offline-capable Linux clone
+(`burnbox-warm-<id>`) is kept booted and empty in the background. It has never
+seen your project, your `$HOME`, or a secret. `burnbox run` claims it with a
+single atomic rename (exactly one run can win), applies the same per-run
+sanitized tar stream and egress proxy as a cold boot, prints
+`[fast] claimed warm VM <id> in <ms>ms`, and auto-burns it on exit like any
+other sandbox. `--no-warm` forces a cold boot; `burnbox warm --stop` empties the
+pool; `burnbox ls` shows pool entries and `burnbox gc` reaps dead ones and
+orphaned claims.
+
+**Streaming port watch.** Instead of spawning a fresh `tart exec` for every
+poll, one persistent `tart exec` streams a `/proc/net/tcp{,6}` snapshot every
+250 ms and prints only open/close diffs. If the stream drops, it reconnects; if
+it cannot reconnect it falls back to the polling watcher automatically. (Tier 1
+reads the shared host `/proc` directly — no child process at all.) The localhost
+proxy uses a blocking accept with a self-connect wake, so an idle first request
+costs sub-millisecond latency instead of a poll tick.
+
+**`--timings`.** Prints exact milliseconds for `audit`, `clone/claim`,
+`boot/ready`, `sync_in`, `first_exec`, `burn`, `total`, and the path taken
+(`cold` or `warm <pool-id> (claimed in <ms>ms)`).
+
+**`burnbox bench [--tier lite|linux] [--warm]`** runs the same lifecycle and
+reports the measured milliseconds per phase for the cold path (and the warm path
+when a pooled VM is available), plus the median `localhost` proxy round-trip in
+ms. Numbers are whatever your host actually measured — nothing is hard-coded.
 
 ---
 
@@ -481,6 +532,7 @@ burnbox mcp [--max-sandboxes N] [--exec-timeout SECS]
 - **Tier 1 is process-level.** `lite` shares the host kernel. It is a fast lane for a single script with `--net none`, not a substitute for a separate-kernel VM on untrusted binaries.
 - **Linux hosts, Phase 1.** Tier 1 (`bwrap --unshare-net`, offline) works today. Tier 2/3 via Tart is macOS-only in Phase 1; a native Linux KVM backend is Phase 2. Prebuilt binaries cover macOS Apple Silicon (arm64), Linux x86_64 and Linux arm64; Intel Macs and other Linux arches build from source (`sh install.sh --from-source`).
 - **Docker.** The container gives you the CLI, audit receipt, sanitizer, and `--dry-run` plan anywhere. Real VM boot (Tart) needs macOS on the host, so inside a Linux container the receipt correctly shows `[FAIL] Backend` and refuses to boot — or use the deterministic mock backend (`BURNBOX_USE_MOCK=1`) to explore the lifecycle.
+- **Warm pool honesty.** `burnbox warm` pools Linux clones only, and only on a host where Tart is ready. It holds no project files, mounts nothing from `$HOME`, and carries no secrets — a claim hands the empty clone to a run, which then applies the same sanitized tar + egress proxy as a cold boot and burns it on exit. `burnbox bench` reports whatever your host actually measured; on a host where a tier is not ready (for example a Linux container without `bwrap`) it prints the exact missing prerequisite instead of inventing numbers.
 - **Disk reality.** The default Linux base is a real Ubuntu cloud image — roughly 3 GB compressed to download, ~5 GB on disk once cloned. It is pulled **only** by `burnbox init`, never by `burnbox run`. The ~20 GB macOS desktop base is downloaded **only** when you run `burnbox init --tier macos`.
 
 ---
