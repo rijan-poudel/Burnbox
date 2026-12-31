@@ -485,8 +485,15 @@ costs sub-millisecond latency instead of a poll tick.
 
 **`burnbox bench [--tier lite|linux] [--warm]`** runs the same lifecycle and
 reports the measured milliseconds per phase for the cold path (and the warm path
-when a pooled VM is available), plus the median `localhost` proxy round-trip in
-ms. Numbers are whatever your host actually measured — nothing is hard-coded.
+only when a pooled VM is actually claimed — an empty pool is reported as skipped,
+never faked), plus the median `localhost` proxy round-trip in ms. Numbers are
+whatever your host actually measured — nothing is hard-coded.
+
+**`burn`/`gc` are honest about failure.** If a sandbox VM cannot be deleted (tart
+missing, delete refused) the manifest is kept so the next `burnbox burn` /
+`burnbox gc` retries, instead of reporting success and leaking the VM.
+Deliberately kept sandboxes (`--keep`) survive a plain `burnbox gc`; use
+`burnbox burn <id>` or `burnbox gc --burn-kept` to remove them.
 
 ---
 

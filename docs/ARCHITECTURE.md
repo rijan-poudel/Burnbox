@@ -171,8 +171,9 @@ fails closed with the exact SUID fix, absent names
   touching base images (`is_protected_base` is checked before every delete) and
   **never** touching a deliberately kept sandbox (`--keep`): kept sandboxes are
   preserved until `burnbox burn <id>` or the explicit `burnbox gc --burn-kept`.
-  If a dead run's VM cannot be deleted (tart missing, delete refused), the
-  manifest is retained so the next `gc` retries instead of silently leaking it.
+  Whenever a VM cannot be deleted (tart missing, delete refused — in `gc`,
+  `burn` or the auto-burn in `run`), the manifest is retained with a warning so
+  the next attempt retries, instead of reporting success and leaking the VM.
 - Warm pool state lives at `~/.burnbox/state/warm/<warm-id>.json`. A claim is a
   single `fs::rename(<id>.json → warm-<id>.claimed.<claimer-pid>)`: exactly one
   run can win, and a crashed claimer leaves a self-describing marker whose dead
