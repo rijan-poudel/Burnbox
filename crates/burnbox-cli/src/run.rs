@@ -227,8 +227,12 @@ fn build_plan(
         host_bind,
     );
     // Validate volume/CPU envelopes early (fail closed, before any boot).
-    parse_size(&spec.max_mem)?;
-    parse_size(&spec.max_disk)?;
+    if parse_size(&spec.max_mem)? == 0 {
+        return Err("--max-mem must be greater than 0 (e.g. 4G)".into());
+    }
+    if parse_size(&spec.max_disk)? == 0 {
+        return Err("--max-disk must be greater than 0 (e.g. 20G)".into());
+    }
     if spec.max_cpus == 0 {
         return Err("--max-cpus must be at least 1".into());
     }
@@ -1667,6 +1671,64 @@ pub mod test_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_size_envelopes_are_refused_before_booting() {
+        // `--max-mem 0` parsed fine and reached the boot path; a zero envelope
+        // is never a valid request.
+        let dir = std::env::temp_dir().join(format!("bb-zero-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let base = || crate::cli::AuditArgs {
+            target: Some(dir.display().to_string()),
+            tier: Some(Tier::Lite),
+            ..crate::cli::AuditArgs::default()
+        };
+        let err = audit_capture(&crate::cli::AuditArgs {
+            max_mem: Some("0".into()),
+            ..base()
+        })
+        .err()
+        .expect("zero --max-mem must be refused");
+        assert!(err.contains("--max-mem"), "{err}");
+        let err = audit_capture(&crate::cli::AuditArgs {
+            max_cpus: Some(0),
+            ..base()
+        })
+        .err()
+        .expect("zero --max-cpus must be refused");
+        assert!(err.contains("--max-cpus"), "{err}");
+        // `audit` passes no --max-disk, so check the disk branch directly.
+        let err = build_plan(
+            "bb-zero-disk",
+            &dir,
+            Some(Tier::Lite),
+            None,
+            None,
+            &[],
+            &[],
+            false,
+            None,
+            None,
+            None,
+            Some("0G".into()),
+            &[],
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+        )
+        .err()
+        .expect("zero --max-disk must be refused");
+        assert!(err.contains("--max-disk"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn signal_flag_and_name_mapping() {
