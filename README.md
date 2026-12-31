@@ -228,7 +228,7 @@ burnbox gc                              Reap orphaned/crashed sandboxes
 - **Tier 1 is process-level.** `lite` shares the host kernel. It is a fast lane for a single script with `--net none`, not a substitute for a separate-kernel VM on untrusted binaries.
 - **Linux hosts, Phase 1.** Tier 1 (`bwrap --unshare-net`, offline) works today. Tier 2/3 via Tart is macOS-only in Phase 1; a native Linux KVM backend is Phase 2.
 - **Docker.** The container gives you the CLI, audit receipt, sanitizer, and `--dry-run` plan anywhere. Real VM boot (Tart) needs macOS on the host, so inside a Linux container the receipt correctly shows `[FAIL] Backend` and refuses to boot — or use the deterministic mock backend (`BURNBOX_USE_MOCK=1`) to explore the lifecycle.
-- **Disk reality.** Default base is a small Linux image (~150 MB–1.5 GB). The ~20 GB macOS desktop base is downloaded **only** when you run `burnbox init --tier macos`.
+- **Disk reality.** The default Linux base is a real Ubuntu cloud image — roughly 3 GB compressed to download, ~5 GB on disk once cloned. It is pulled **only** by `burnbox init`, never by `burnbox run`. The ~20 GB macOS desktop base is downloaded **only** when you run `burnbox init --tier macos`.
 
 ---
 
