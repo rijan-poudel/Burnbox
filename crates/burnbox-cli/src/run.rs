@@ -1012,11 +1012,11 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         return 130;
     }
 
-    // A claimed warm VM is already booted and its guest agent answered the
-    // readiness probe during the claim, so no VM is started here. The `start`
-    // step still runs for the claimed path: for the mock backend it registers
-    // the instance with the deterministic backend (no-op for Tart and for a
-    // fresh non-mock boot, which `create_instance` already registered).
+    // A claimed warm VM is already booted (the pool builder's `tart run` owns
+    // it) and its guest agent answered the readiness probe during the claim.
+    // `start` still runs for the claimed path, but it ATTACHES rather than
+    // booting: the mock backend registers the instance, and TartBackend waits
+    // on the live VM's recorded IP + guest agent (never a second `tart run`).
     let boot_started = Instant::now();
     if warm_pool_id.is_some() {
         if let Err(e) = backend.start(&handle, &spec) {
