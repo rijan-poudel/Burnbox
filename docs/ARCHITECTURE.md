@@ -180,7 +180,12 @@ fails closed with the exact SUID fix, absent names
   pid `gc` uses to delete the VM. A claim only ever matches a live clone of the
   same tier/backend and net posture (`--net none` never gets an online clone).
   A claimed clone is never renamed (tart cannot safely rename a running VM);
-  the run adopts it by name and still auto-burns it on exit.
+  the run adopts it by name and still auto-burns it on exit. On a real Mac the
+  claimed VM already has its own `tart run` (spawned by the pool builder), so
+  `TartBackend::start` **attaches** to it — recorded `guest_ip` (else
+  `tart ip`) plus the guest-agent wait — and never spawns a second `tart run`.
+  A claim marker is only removed once its VM is actually deleted; if the delete
+  fails the marker/manifest stays for the next `gc`.
 - `burnbox mcp` reuses the same manifest/signal/CleanupGuard machinery: the
   server records every sandbox it creates and burns it on stdin EOF and on
   SIGINT/SIGTERM, and its `run` tool shells out to `burnbox run --exec` so the
