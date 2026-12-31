@@ -420,7 +420,10 @@ mod tests {
             let mut rows: Vec<String> = Vec::new();
             let mut saw_begin = false;
             let mut closed = false;
-            for _ in 0..256 {
+            let mut saw_header = false;
+            // A busy host can have thousands of sockets, so read until the
+            // frame closes rather than assuming a row count.
+            for _ in 0..200_000 {
                 match stream.next_line(Duration::from_secs(5)) {
                     LineRead::Line(l) => {
                         if l.trim() == "@@burnbox-ports" {
@@ -429,6 +432,9 @@ mod tests {
                             closed = true;
                             break;
                         } else {
+                            if l.contains("sl") || l.contains("local_address") {
+                                saw_header = true;
+                            }
                             rows.push(l);
                         }
                     }
@@ -436,14 +442,15 @@ mod tests {
                 }
             }
             stream.kill();
-            assert!(saw_begin, "script produced no @@burnbox-ports frame: {rows:?}");
-            assert!(closed, "frame never closed with @@end: {rows:?}");
+            assert!(saw_begin, "script produced no @@burnbox-ports frame");
+            assert!(
+                closed,
+                "frame never closed with @@end ({} rows read)",
+                rows.len()
+            );
             if cfg!(target_os = "linux") {
                 // /proc exists on the host: the frame carries the table header.
-                assert!(
-                    rows.iter().any(|l| l.contains("sl") || l.contains("local_address")),
-                    "frame must carry the /proc table header on Linux: {rows:?}"
-                );
+                assert!(saw_header, "frame must carry the /proc table header on Linux");
             }
             // Off Linux the `cat` is empty and the frame still closes at once —
             // it must never hang waiting for a table that does not exist.

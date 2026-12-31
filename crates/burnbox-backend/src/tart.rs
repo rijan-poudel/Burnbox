@@ -721,9 +721,9 @@ impl HypervisorBackend for TartBackend {
             .ok_or_else(|| format!("no stdin pipe for tart exec '{vm}'"))?;
         let payload = tar_bytes.to_vec();
         let writer = thread::spawn(move || {
-            let res = stdin.write_all(&payload).and_then(|_| stdin.flush());
-            // `stdin` drops here, closing the pipe: that is the EOF `tar xf -` waits for.
-            res
+            // `stdin` drops at the end of this closure, closing the pipe: that
+            // is the EOF `tar xf -` waits for.
+            stdin.write_all(&payload).and_then(|_| stdin.flush())
         });
         let result = child
             .wait_with_output()

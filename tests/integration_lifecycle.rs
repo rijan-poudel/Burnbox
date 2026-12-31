@@ -726,9 +726,82 @@ fn reaper_cleans_dead_pid_manifests_and_preserves_live_runs() {
     let runs = home.join("state").join("runs");
     assert!(!runs.join("bb-dead.json").exists(), "dead manifest should be reaped");
     assert!(!runs.join("bb-dead").exists(), "dead workdir should be removed");
-    assert!(!runs.join("bb-kept.json").exists(), "kept manifest should be reaped");
+    // A `--keep` sandbox is deliberate user state: plain gc must NOT touch it.
+    assert!(runs.join("bb-kept.json").exists(), "kept manifest must survive plain gc");
+    assert!(runs.join("bb-kept").exists(), "kept workdir must survive plain gc");
     assert!(runs.join("bb-live.json").exists(), "live manifest must survive");
     assert!(runs.join("bb-live").exists(), "live workdir must survive");
+
+    // `gc --burn-kept` is the explicit opt-in: it burns the kept sandbox and
+    // leaves the live one alone.
+    let out = Command::new(burnbox_bin())
+        .args(["gc", "--burn-kept"])
+        .env("BURNBOX_HOME", &home)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "gc --burn-kept failed");
+    assert!(!runs.join("bb-kept.json").exists(), "--burn-kept must burn the kept sandbox");
+    assert!(!runs.join("bb-kept").exists(), "--burn-kept must remove the kept workdir");
+    assert!(runs.join("bb-live.json").exists(), "live manifest must still survive");
+    let _ = fs::remove_dir_all(&home);
+}
+
+// ---------------------------------------------------------------------------
+// 8b. gc must never delete a base image, and a failed VM delete keeps the
+//     manifest for a retry (no silent leak).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn gc_never_deletes_base_images_and_keeps_manifests_when_tart_fails() {
+    let home = unique_tmp("gc-vm-home");
+    let runs = home.join("state").join("runs");
+    fs::create_dir_all(&runs).unwrap();
+    // A dead run whose recorded VM name is the real Linux base image.
+    let base = Config::builtin().images.linux_base.clone();
+    let m = format!(
+        r#"{{"id":"bb-baseish","target":"/tmp/t","tier":"linux","profile":"web","backend":"tart","pid":999999,"created_at":"2026-12-30T00:00:00Z","keep":false,"status":"running","workdir":"{}","host_bind":"127.0.0.1","forwarded_ports":[],"egress_token":"t","vm_name":"{base}"}}"#,
+        runs.join("bb-baseish").display()
+    );
+    fs::write(runs.join("bb-baseish.json"), m).unwrap();
+    fs::create_dir_all(runs.join("bb-baseish")).unwrap();
+
+    // Fake tart: logs every call, succeeds on nothing.
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let log = home.join("tart.log");
+    let shim = bin.join("tart");
+    fs::write(
+        &shim,
+        format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 0\n", log.display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let _guard = env_lock();
+    std::env::set_var("PATH", format!("{}:{old_path}", bin.display()));
+    let out = Command::new(burnbox_bin())
+        .arg("gc")
+        .env("BURNBOX_HOME", &home)
+        .env("PATH", format!("{}:{old_path}", bin.display()))
+        .output()
+        .unwrap();
+    std::env::set_var("PATH", old_path);
+    drop(_guard);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "gc failed: {stdout} {stderr}");
+    assert!(
+        !fs::read_to_string(&log).unwrap_or_default().contains("delete"),
+        "gc must refuse to delete a protected base image: {stdout}"
+    );
+    assert!(
+        runs.join("bb-baseish.json").exists(),
+        "manifest must stay when its VM could not be deleted: {stdout}"
+    );
     let _ = fs::remove_dir_all(&home);
 }
 

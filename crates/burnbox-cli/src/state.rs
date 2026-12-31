@@ -10,7 +10,12 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReapReport {
     pub reaped: Vec<String>,
+    /// Running sandboxes whose owning process is still alive.
     pub skipped_live: Vec<String>,
+    /// Deliberately kept sandboxes (`--keep`): never reaped by plain `gc`.
+    pub skipped_kept: Vec<String>,
+    /// Orphans whose VM could not be deleted (e.g. tart missing): manifest kept.
+    pub skipped_unreaped: Vec<String>,
     pub errors: Vec<String>,
 }
 
@@ -85,11 +90,14 @@ pub fn resolve_manifest(id: Option<&str>) -> Result<RunManifest, String> {
 }
 
 /// Removes manifests whose owning PID is gone (crashed CLI) without touching
-/// base images. Live runs are left alone.
-pub fn reap() -> Result<ReapReport, String> {
+/// base images. Live runs and deliberately kept sandboxes are left alone;
+/// `include_kept` also burns kept sandboxes (`burnbox gc --burn-kept`).
+pub fn reap(include_kept: bool) -> Result<ReapReport, String> {
     let mut report = ReapReport {
         reaped: Vec::new(),
         skipped_live: Vec::new(),
+        skipped_kept: Vec::new(),
+        skipped_unreaped: Vec::new(),
         errors: Vec::new(),
     };
     let dir = state_dir()?;
@@ -115,21 +123,35 @@ pub fn reap() -> Result<ReapReport, String> {
             report.skipped_live.push(m.id);
             continue;
         }
-        // Dead or kept-stale run: its VM is now an orphan (a kept sandbox that
-        // was never burned, or a CLI that crashed). Delete the VM by its
-        // recorded name — a claimed warm VM keeps `burnbox-warm-<hex>` — but
-        // never a base image.
+        // A KEPT sandbox is deliberate user state (`--keep`): its VM, disk and
+        // workdir stay until the user burns it (`burnbox burn <id>`) or asks
+        // gc to burn everything (`burnbox gc --burn-kept`). Never reap it here.
+        if m.status == RunStatus::Kept && !include_kept {
+            report.skipped_kept.push(m.id);
+            continue;
+        }
+        // Dead/crashed run (`Running` with a gone pid): its sandbox is a true
+        // orphan. Stop it immediately, then destroy it when tart is present —
+        // by the recorded name (a claimed warm VM keeps `burnbox-warm-<hex>`),
+        // never a base image. If tart is missing or the stop/delete fails, the
+        // manifest is RETAINED so a later `burnbox gc` (with tart) can retry.
         if m.backend == "tart" {
             let vm = m.vm_name();
             if burnbox_backend::is_protected_base(&vm, &burnbox_core::Config::builtin()) {
                 report
                     .errors
                     .push(format!("refusing to delete protected base image '{vm}'"));
-            } else if let Err(e) = crate::warm::stop_and_delete_vm(&vm) {
-                // Deleting a VM that is already gone is not an error worth
-                // failing gc over; surface it as a note.
+                report.skipped_unreaped.push(m.id.clone());
+                continue;
+            }
+            if let Err(e) = crate::warm::stop_and_delete_vm(&vm) {
+                // A VM that is already gone is not an error worth failing gc
+                // over; anything else (tart missing, a refused delete) keeps
+                // the manifest so a later gc retries instead of leaking it.
                 if !e.contains("not found") && !e.contains("does not exist") {
                     report.errors.push(format!("{vm}: {e}"));
+                    report.skipped_unreaped.push(m.id.clone());
+                    continue;
                 }
             }
         }

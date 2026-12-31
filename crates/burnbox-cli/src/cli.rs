@@ -15,7 +15,7 @@ pub enum Command {
     Pull(PullArgs),
     Undo(Option<String>),
     Burn(BurnArgs),
-    Gc,
+    Gc(GcArgs),
     Mcp(McpArgs),
     McpHelp,
     Warm(WarmArgs),
@@ -135,6 +135,14 @@ pub struct BurnArgs {
     pub all: bool,
 }
 
+/// `burnbox gc [--burn-kept]` — reap crashed runs and dead warm sandboxes.
+/// Plain `gc` NEVER touches a deliberately kept sandbox (`--keep`); pass
+/// `--burn-kept` to burn those too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GcArgs {
+    pub burn_kept: bool,
+}
+
 pub const HELP_TEXT: &str = "\
 burnbox — zero-trust ephemeral sandboxes for untrusted repos, build scripts, and AI agents
 
@@ -156,7 +164,8 @@ USAGE:
                                         --dry-run previews without touching the host
     burnbox undo [RUN_ID]               Lossless rollback of the last `pull`
     burnbox burn [RUN_ID | --all]       Stop and delete ephemeral sandboxes (keeps base images)
-    burnbox gc                          Reap orphaned/crashed sandboxes
+    burnbox gc [--burn-kept]            Reap orphaned/crashed sandboxes and dead warm VMs
+                                        (kept sandboxes are preserved; --burn-kept burns them)
     burnbox mcp [--max-sandboxes N] [--exec-timeout SECS]
                                         MCP server (JSON-RPC 2.0 over stdio) exposing
                                         audit, run, diff, pull, ports, ls, burn to agents
@@ -256,7 +265,7 @@ pub fn parse(argv: &[String]) -> Result<Command, String> {
         "pull" => parse_pull(rest).map(Command::Pull),
         "undo" => Ok(Command::Undo(rest.first().cloned())),
         "burn" => parse_burn(rest).map(Command::Burn),
-        "gc" | "reap" => Ok(Command::Gc),
+        "gc" | "reap" => parse_gc(rest).map(Command::Gc),
         "warm" => parse_warm(rest).map(Command::Warm),
         "bench" => parse_bench(rest).map(Command::Bench),
         "mcp" => {
@@ -497,6 +506,24 @@ fn parse_burn(args: &[String]) -> Result<BurnArgs, String> {
     Ok(out)
 }
 
+fn parse_gc(args: &[String]) -> Result<GcArgs, String> {
+    let mut out = GcArgs::default();
+    for a in args {
+        match a.as_str() {
+            "--burn-kept" => out.burn_kept = true,
+            "--help" | "-h" => {
+                return Err(
+                    "gc [--burn-kept] — reap crashed runs, dead warm VMs, orphaned claims. \
+                     Kept sandboxes (--keep) are preserved unless --burn-kept is given."
+                        .into(),
+                );
+            }
+            other => return Err(format!("unknown gc option '{other}'")),
+        }
+    }
+    Ok(out)
+}
+
 fn parse_warm(args: &[String]) -> Result<WarmArgs, String> {
     let mut out = WarmArgs::default();
     let mut i = 0;
@@ -703,6 +730,24 @@ mod tests {
         assert!(s.confirm);
         assert!(parse(&v(&["setup", "--tier", "windows"])).is_err());
         assert!(parse(&v(&["setup", "--bogus"])).is_err());
+    }
+
+    #[test]
+    fn parses_gc_and_its_burn_kept_opt_in() {
+        let Command::Gc(g) = parse(&v(&["gc"])).unwrap() else {
+            panic!("expected gc");
+        };
+        assert!(!g.burn_kept);
+        let Command::Gc(g) = parse(&v(&["gc", "--burn-kept"])).unwrap() else {
+            panic!("expected gc");
+        };
+        assert!(g.burn_kept);
+        // `reap` is an alias.
+        let Command::Gc(g) = parse(&v(&["reap"])).unwrap() else {
+            panic!("expected gc via reap alias");
+        };
+        assert!(!g.burn_kept);
+        assert!(parse(&v(&["gc", "--nope"])).is_err());
     }
 
     #[test]

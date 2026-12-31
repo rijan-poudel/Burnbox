@@ -194,7 +194,9 @@ pub fn stop_and_delete_vm(vm: &str) -> Result<(), String> {
         return Err(format!("refusing to delete protected base image '{vm}'"));
     }
     if !tart_on_path() {
-        return Ok(());
+        // Nothing we can delete without tart. Report it so callers keep any
+        // manifest and retry on the next gc instead of silently leaking the VM.
+        return Err(format!("tart not on PATH: cannot stop/delete '{vm}' yet"));
     }
     let _ = Command::new("tart")
         .args(["stop", vm])
@@ -569,7 +571,7 @@ pub fn ls_lines() -> Vec<String> {
         .into_iter()
         .map(|m| {
             format!(
-                "  {:<28} {:<8} {:<8} {:<6} {:<8} {}",
+                "  {:<28} {:<8} {:<8} {:<10} {:<8} {}",
                 m.id,
                 m.status,
                 m.tier.as_str(),

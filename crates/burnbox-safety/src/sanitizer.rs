@@ -250,7 +250,7 @@ impl<'a> Walker<'a> {
                     data = scrubbed.into_bytes();
                 }
             }
-            let mode = (meta.permissions().mode() & 0o7777) as u32;
+            let mode = meta.permissions().mode() & 0o7777;
             self.add(&TarEntry {
                 path: rel_str(&rel),
                 kind: TarKind::File,

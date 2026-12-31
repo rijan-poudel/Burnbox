@@ -49,7 +49,7 @@ fn main() -> ExitCode {
         cli::Command::Pull(args) => cmd_pull(&args),
         cli::Command::Undo(id) => cmd_undo(id.as_deref()),
         cli::Command::Burn(args) => cmd_burn(&args),
-        cli::Command::Gc => cmd_gc(),
+        cli::Command::Gc(args) => cmd_gc(&args),
         cli::Command::Warm(args) => warm::cmd_warm(&args),
         cli::Command::Bench(args) => bench::cmd_bench(&args),
         cli::Command::Mcp(args) => mcp::cmd_mcp(&args),
@@ -221,7 +221,7 @@ fn cmd_ls() -> i32 {
         println!("  (none) — pre-boot one with `burnbox warm` so `burnbox run` claims it in <1s");
     } else {
         println!(
-            "  {:<28} {:<8} {:<8} {:<6} {:<8} VM",
+            "  {:<28} {:<8} {:<8} {:<10} {:<8} VM",
             "WARM ID", "STATUS", "TIER", "NET", "ALIVE"
         );
         for line in &warm_lines {
@@ -573,8 +573,8 @@ fn cmd_burn(args: &cli::BurnArgs) -> i32 {
     outcome.rc
 }
 
-fn cmd_gc() -> i32 {
-    let report = match state::reap() {
+fn cmd_gc(args: &cli::GcArgs) -> i32 {
+    let report = match state::reap(args.burn_kept) {
         Ok(r) => r,
         Err(e) => {
             ui::err_line(&e);
@@ -589,6 +589,21 @@ fn cmd_gc() -> i32 {
     }
     for id in &report.skipped_live {
         println!("  {} skipped live sandbox {}", ui::dim("·"), id);
+    }
+    for id in &report.skipped_kept {
+        println!(
+            "  {} kept sandbox {} (kept on purpose — burn it with `burnbox burn {}`)",
+            ui::dim("·"),
+            id,
+            id
+        );
+    }
+    for id in &report.skipped_unreaped {
+        println!(
+            "  {} could not reap {} — manifest kept so the next gc retries",
+            ui::dim("·"),
+            id
+        );
     }
     for id in &stale {
         println!("  {} removed stale run dir {}", ui::green("✓"), id);

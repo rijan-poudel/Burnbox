@@ -50,12 +50,10 @@ pub fn filter_env(
             && !k.starts_with(|c: char| c.is_ascii_digit());
         if is_sensitive(k) || !valid_name {
             blocked.push(format!("{k} (explicit --env rejected: sensitive or invalid name)"));
+        } else if let Some(existing) = allowed.iter_mut().find(|(ek, _)| ek == k) {
+            existing.1 = v.clone();
         } else {
-            if let Some(existing) = allowed.iter_mut().find(|(ek, _)| ek == k) {
-                existing.1 = v.clone();
-            } else {
-                allowed.push((k.clone(), v.clone()));
-            }
+            allowed.push((k.clone(), v.clone()));
         }
     }
     allowed.sort_by(|a, b| a.0.cmp(&b.0));

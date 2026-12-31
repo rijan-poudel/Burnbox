@@ -168,7 +168,11 @@ fails closed with the exact SUID fix, absent names
 - `burnbox gc` reaps manifests whose PID is dead (deleting their VM by the
   recorded `vm_name`, which a claimed warm clone keeps), removes stale run dirs,
   and reaps dead warm-pool entries plus orphaned claim markers — **never**
-  touching base images (`is_protected_base` is checked before every delete).
+  touching base images (`is_protected_base` is checked before every delete) and
+  **never** touching a deliberately kept sandbox (`--keep`): kept sandboxes are
+  preserved until `burnbox burn <id>` or the explicit `burnbox gc --burn-kept`.
+  If a dead run's VM cannot be deleted (tart missing, delete refused), the
+  manifest is retained so the next `gc` retries instead of silently leaking it.
 - Warm pool state lives at `~/.burnbox/state/warm/<warm-id>.json`. A claim is a
   single `fs::rename(<id>.json → warm-<id>.claimed.<claimer-pid>)`: exactly one
   run can win, and a crashed claimer leaves a self-describing marker whose dead

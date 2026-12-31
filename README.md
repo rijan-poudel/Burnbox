@@ -440,7 +440,8 @@ burnbox diff [run-id]                   Unified diff of changes made inside the 
 burnbox pull [run-id] [subpath]         Copy reviewed changes back (with lossless backup)
 burnbox undo [run-id]                   Lossless rollback of the last `burnbox pull`
 burnbox burn [run-id | --all]           Stop & delete ephemeral clones (protects base images)
-burnbox gc                              Reap orphaned/crashed sandboxes and dead warm VMs
+burnbox gc [--burn-kept]                Reap crashed sandboxes, dead warm VMs, orphaned claims
+                                        (kept sandboxes survive; --burn-kept burns them too)
 burnbox mcp [--max-sandboxes N] [--exec-timeout SECS]
                                         MCP server (JSON-RPC 2.0 over stdio) for coding agents:
                                         audit, run, diff, pull, ports, ls, burn
