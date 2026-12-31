@@ -143,18 +143,29 @@ pub fn run() -> i32 {
         ("sandbox-exec", "Tier 1 deny-first sandbox driver (macOS)"),
     ] {
         let found = binary_exists(name);
-        let mark = if found {
+        // Softnet also needs root (SUID bit or passwordless sudo) to create
+        // its vmnet interface — spell that out instead of a bare "found".
+        let (state, fix) = if name == "softnet" && cfg!(target_os = "macos") {
+            match burnbox_backend::tart::softnet_doctor_status() {
+                None => ("found (ready)".to_string(), None),
+                Some((status, fix)) => (status, fix),
+            }
+        } else {
+            (if found { "found" } else { "not found" }.to_string(), None)
+        };
+        // A tool that is present but unusable (Softnet without root) is a
+        // warning, not a check mark.
+        let mark = if fix.is_some() {
+            ui::yellow("!")
+        } else if found {
             ui::green("✓")
         } else {
             ui::dim("·")
         };
-        println!(
-            "  {} {:<14} {} {}",
-            mark,
-            name,
-            if found { "found" } else { "not found" },
-            ui::dim(why)
-        );
+        println!("  {} {:<14} {} {}", mark, name, state, ui::dim(why));
+        if let Some(fix) = fix {
+            println!("      {} {}", ui::dim("fix:"), fix);
+        }
     }
     match docker_has_network_none() {
         Some(_) => line("docker", "present (optional; not used for isolation)"),
@@ -217,7 +228,7 @@ pub fn run() -> i32 {
 
     println!(
         "\n{}",
-        ui::dim("Note: Burnbox never runs sudo and never installs packages for you. Suggested commands are printed verbatim.")
+        ui::dim("Note: Burnbox never escalates privileges and never installs packages. The only sudo call it makes is `sudo -n true`, a non-interactive probe to see whether passwordless sudo is already configured (for Softnet). Suggested fix commands are printed verbatim for you to run.")
     );
     0
 }

@@ -21,6 +21,18 @@ fn gateway_caveat(caps: &BackendCaps) -> &'static str {
     }
 }
 
+/// The actionable fix when egress is not enforced: prefer the backend's own
+/// prereq hint when it is about Softnet's root requirement (already installed,
+/// just missing the SUID bit), else the install command.
+fn softnet_fix(prereqs: &PrereqReport) -> String {
+    for hint in &prereqs.hints {
+        if hint.contains("SUID") || hint.contains("passwordless sudo") {
+            return hint.clone();
+        }
+    }
+    format!("install Softnet: {SOFTNET_INSTALL}")
+}
+
 pub fn evaluate(
     spec: &SandboxSpec,
     sanitize: &SanitizeReport,
@@ -74,8 +86,8 @@ pub fn evaluate(
                 "OFFLINE: zero outbound packets (boundary deny)".into()
             } else {
                 format!(
-                    "NOT ENFORCED: this backend has no offline switch — install Softnet so the VM is default-denied: {}",
-                    SOFTNET_INSTALL
+                    "NOT ENFORCED: this backend has no offline switch — Softnet is what makes the VM default-denied: {}",
+                    softnet_fix(prereqs)
                 )
             }
         }
@@ -89,7 +101,7 @@ pub fn evaluate(
             } else {
                 format!(
                     "NOT ENFORCED: LAN/metadata blocking needs Softnet — {}",
-                    SOFTNET_INSTALL
+                    softnet_fix(prereqs)
                 )
             }
         }
@@ -102,7 +114,7 @@ pub fn evaluate(
             } else {
                 format!(
                     "NOT ENFORCED: LAN/metadata blocking needs Softnet — {}",
-                    SOFTNET_INSTALL
+                    softnet_fix(prereqs)
                 )
             }
         }
@@ -291,6 +303,35 @@ mod tests {
         let report = evaluate(&s, &SanitizeReport::default(), &caps, &PrereqReport::ready(), &[], "tart");
         assert!(!report.passed);
         assert!(report.render().contains("requires --expose-lan"));
+    }
+
+    /// Softnet installed but unable to get root: the audit must name the SUID
+    /// fix (the backend's own prereq hint), not tell the user to reinstall.
+    #[test]
+    fn egress_surfaces_the_suid_fix_when_softnet_is_installed_but_not_root() {
+        let caps = BackendCaps {
+            kernel_isolation: true,
+            auto_localhost: true,
+            egress_filter: false,
+            ..Default::default()
+        };
+        let mut prereqs = PrereqReport::ready();
+        prereqs.ok = false;
+        prereqs.hints.push(
+            "Softnet needs root to create its vmnet interface: give it the SUID bit with `sudo chown root:wheel '/opt/homebrew/bin/softnet' && sudo chmod u+s '/opt/homebrew/bin/softnet'` (or configure passwordless sudo)"
+                .into(),
+        );
+        let mut s = spec();
+        s.net_mode = NetMode::Allowlist;
+        let report = evaluate(&s, &SanitizeReport::default(), &caps, &prereqs, &[], "tart");
+        let rendered = report.render();
+        assert!(!report.passed);
+        assert!(rendered.contains("[FAIL] Egress"), "{rendered}");
+        assert!(rendered.contains("chmod u+s"), "{rendered}");
+        assert!(
+            !rendered.contains("brew install openai/tools/softnet"),
+            "must not tell the user to reinstall an installed Softnet: {rendered}"
+        );
     }
 
     /// A VM backend whose NIC is not filtered must fail closed on every net

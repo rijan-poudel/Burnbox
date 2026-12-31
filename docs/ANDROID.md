@@ -27,12 +27,16 @@ Every skipped path is listed in the receipt with its reason.
 ## Building an APK
 
 ```bash
-burnbox audit ./my-android-app          # confirm tier=linux profile=android
+burnbox audit ./my-android-app
 burnbox run ./my-android-app --exec "./gradlew assembleDebug"
-# review and pull the artifact back (with a lossless backup):
 burnbox pull <run-id> app/build/outputs/apk/debug/
-burnbox undo <run-id>                    # roll back if you don't like it
+burnbox undo <run-id>
 ```
+
+Each line stands alone — `#` is not a comment in interactive zsh unless
+`setopt interactive_comments` is enabled, so comments in a pasted block become
+arguments. The audit confirms `tier=linux profile=android`, `pull` copies the
+artifact back with a lossless backup, and `undo` rolls it back.
 
 `burnbox pull` validates every returned path (no absolute paths, no `..`, no
 escaping symlinks, no `.git/hooks|config|index`) and checks the SHA-256 baseline

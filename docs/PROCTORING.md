@@ -37,9 +37,12 @@ for that assessment.
   take-home actually did and roll it back losslessly.
 
 ```bash
-burnbox audit ./takehome --profile interview     # see the receipt first
-burnbox run ./takehome --profile interview       # boots strict, burns on exit
+burnbox audit ./takehome --profile interview
+burnbox run ./takehome --profile interview
 ```
+
+`audit` prints the PASS/WARN/FAIL receipt first; `run` boots strict and burns on
+exit.
 
 ## Common questions
 

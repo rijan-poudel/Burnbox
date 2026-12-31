@@ -118,10 +118,13 @@ egress proxy binds there.
 
 `egress_filter` is the honesty switch for the audit: it is true only when the
 backend enforces the egress policy at a boundary the sandbox cannot bypass
-(Seatbelt/bwrap deny outbound except the proxy; Tart with Softnet, whose packet
-filter drops every non-global IPv4 destination). A VM backend without Softnet
-reports `[FAIL] Egress` and refuses to boot, naming
-`brew install openai/tools/softnet`.
+(Seatbelt/bwrap deny outbound except the proxy; Tart with a *usable* Softnet,
+whose packet filter drops every non-global IPv4 destination). Softnet needs root
+(SUID bit or passwordless sudo) to create its vmnet interface, so the Tart
+backend probes for that too (`softnet_privilege_state`): present-but-not-root
+fails closed with the exact SUID fix, absent names
+`brew install openai/tools/softnet`. `burnbox doctor` reports
+`softnet found (ready)` or the fix.
 
 ### Backend matrix
 

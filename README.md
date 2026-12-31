@@ -2,7 +2,7 @@
 
 **Zero-trust, ephemeral sandboxes for untrusted repos, take-home tests, build scripts, and AI coding agents.**
 One command strips your secrets, refuses to mount your `$HOME`, blocks your LAN, proves it with a PASS/WARN/FAIL security receipt, and burns the sandbox on exit.
-Pure Rust, zero external crates, zero `sudo` — runs on macOS Apple Silicon and Linux.
+Pure Rust, zero external crates, never escalates privileges — runs on macOS Apple Silicon and Linux.
 
 ### Try it in one command
 
@@ -18,7 +18,7 @@ No Docker? Build and run the binary directly (Rust 1.88+):
 cargo build --release -p burnbox-cli --bin burnbox && ./target/release/burnbox audit tests/fixtures/dirty-repo
 ```
 
-Install `burnbox` onto your `PATH` (from a checkout; never uses `sudo`, never installs packages):
+Install `burnbox` onto your `PATH` (from a checkout; never escalates privileges, never installs packages):
 
 ```sh
 sh install.sh
@@ -27,11 +27,20 @@ sh install.sh
 Then:
 
 ```sh
-burnbox run ./sketchy-takehome --profile interview     # strictest lockdown, auto-burn
-burnbox run ./webapp --open                            # tiny Linux VM, auto-forwards :5173 to localhost
-burnbox run ./my-agent --profile agent --exec "rm -rf /"   # agent-proof; host is untouched
-burnbox audit ./dirty-repo                             # PASS/WARN/FAIL proof before you run anything
+burnbox run ./sketchy-takehome --profile interview
+burnbox run ./webapp --open
+burnbox run ./my-agent --profile agent --exec "rm -rf /"
+burnbox audit ./dirty-repo
 ```
+
+(One command per line, no trailing `#` comments — interactive zsh treats `#` as
+an argument unless `setopt interactive_comments` is on, so comments inside a
+pasted block become arguments to the command.)
+
+Tier 2/3 (the Linux VM behind `--open` / `--cmd`) also needs **Softnet** plus
+its root setup — see [Tier 2/3 egress needs Softnet](#security-model) — and a
+base image from `burnbox init`. `burnbox doctor` tells you exactly what is
+missing and the command to fix it.
 
 ---
 
@@ -216,9 +225,19 @@ burnbox gc                              Reap orphaned/crashed sandboxes
 - **Sanitizer** drops secrets (`.env*` except examples, `*.pem`, `*.key`, `id_rsa*`, `.ssh`, `.aws`, `.gnupg`, `.kube`, `.npmrc`, `.pypirc`, `.netrc`, `credentials.json`, `*serviceAccount*.json`, `local.properties`, `.git/hooks`, …), scrubs credential lines from `.git/config`, drops escaping symlinks, and skips noisy dep dirs by default. Every skipped path is reported.
 - **Env allowlist.** Only `TERM`, `LANG`, `TZ`, `NO_COLOR` + explicit `--env KEY=VAL` reach the guest. Anything matching `*TOKEN*`, `*SECRET*`, `*KEY*`, `*PASS*`, `AWS_*`, `DATABASE_URL`, … is refused even if you pass it explicitly.
 - **Capability-scoped egress.** HTTP/CONNECT proxy requires a per-run CSPRNG token (32 bytes from `/dev/urandom`, fail-closed — never a weak fallback). Read-only allowlisted domains allow `GET`/`HEAD` only; mutations need `--allow-upload <domain>`. Private/LAN/loopback/metadata/CGNAT CIDRs are always blocked — including IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`) which is unwrapped before matching. DNS is resolved once inside the proxy with every returned IP validated before dialing (DNS-rebinding defense). Sandboxed tools find the proxy through injected `HTTP_PROXY`/`HTTPS_PROXY` (`http://<per-run-token>@host:port`, which curl/npm/pip/git turn into `Proxy-Authorization: Basic`).
-- **Tier 2/3 egress needs Softnet.** A Tart VM's NIC is filtered by **Softnet** (`tart run --net-softnet`), which drops every non-global IPv4 destination — LAN, link-local/metadata (`169.254.169.254`), CGNAT — and, for `--net none`, blocks `0.0.0.0/0` outright. The capability proxy listens on the VM's gateway IP (the one host address Softnet keeps reachable) with a per-run token. Without Softnet (`brew install openai/tools/softnet`, macOS 26+) the audit reports `[FAIL] Egress` and refuses to boot — it never claims containment it cannot enforce.
+- **Tier 2/3 egress needs Softnet.** A Tart VM's NIC is filtered by **Softnet** (`tart run --net-softnet`), which drops every non-global IPv4 destination — LAN, link-local/metadata (`169.254.169.254`), CGNAT — and, for `--net none`, blocks `0.0.0.0/0` outright. The capability proxy listens on the VM's gateway IP (the one host address Softnet keeps reachable) with a per-run token. Without Softnet the audit reports `[FAIL] Egress` and refuses to boot — it never claims containment it cannot enforce.
+
+  Softnet needs **root** to create its `vmnet` interface and tune DHCP: its README requires either a **SUID bit on the binary** or **passwordless sudo**. Burnbox checks both up front (in `audit`, `doctor`, and `run`) and prints the exact fix rather than failing at boot. Two steps, run once by you:
+
+  ```sh
+  brew install openai/tools/softnet
+  sudo chown root:wheel "$(which softnet)"
+  sudo chmod u+s "$(which softnet)"
+  ```
+
+  `burnbox doctor` shows `softnet found (ready)` when the `setuid` bit is set (or `sudo -n true` succeeds), and `softnet found, but cannot get root` with the fix command otherwise. Requires macOS 26 (Tahoe).
 - **Fail closed.** If any isolation invariant fails (missing backend, bad envelope, unsafe host bind), Burnbox refuses to boot with a clear receipt rather than degrading silently.
-- **Never `sudo`, never silent installs.** When something is missing (e.g. `tart`, `bwrap`), Burnbox prints the exact command for *you* to run.
+- **Never escalates, never silent installs.** When something is missing (e.g. `tart`, `bwrap`, Softnet's SUID bit), Burnbox prints the exact command for *you* to run. Its only `sudo` call is `sudo -n true` — a non-interactive probe to detect whether passwordless sudo is already configured (one of Softnet's two supported root paths).
 - **Host-side resource ceilings.** vCPU, RAM, sparse-disk, and proxy connection caps are enforced on the host — never trusted to guest cgroups alone.
 - **Symlink-fenced deletion** on the host (`remove_under` canonicalizes and blocks `.`, `..`, root itself, and escapes).
 
@@ -250,8 +269,8 @@ Burnbox is built on 2025–2026 systems research: a hypervisor-neutral backend t
 ## Development
 
 ```bash
-cargo test --workspace                  # unit + integration test suites
-cargo clippy --workspace --all-targets -- -D warnings   # zero warnings
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
 cargo build --release -p burnbox-cli --bin burnbox
 ```
 
@@ -263,4 +282,4 @@ BURNBOX_USE_MOCK=1 burnbox run tests/fixtures/dirty-repo --tier lite --net none 
 
 ## License
 
-MIT OR Apache-2.0 — see [LICENSE](LICENSE).
+MIT — see [LICENSE](LICENSE).
