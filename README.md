@@ -32,11 +32,13 @@ burnbox run tests/fixtures/dirty-repo --dry-run
 burnbox audit tests/fixtures/dirty-repo
 ```
 
-And with a repo of your own (substitute its path):
+For a project of your own, `cd` into that project first and point Burnbox at
+the current directory. `.` is a real path, so these lines work as-is — there is
+no path to fill in:
 
 ```sh
-burnbox run ./path/to/your-app --open
-burnbox run ./path/to/your-app --profile agent --exec "rm -rf /"
+burnbox run . --open
+burnbox run . --profile agent --exec "rm -rf /"
 ```
 
 (One command per line, no trailing `#` comments — interactive zsh treats `#` as

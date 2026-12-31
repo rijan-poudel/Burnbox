@@ -115,20 +115,27 @@ fn resolve_target(target: Option<&str>) -> Result<PathBuf, String> {
 }
 
 /// A missing target is almost always a wrong path (or a placeholder copied from
-/// a README). Say where we looked and give a copy-pasteable way forward.
+/// a README). Say exactly what was not found: a relative path was resolved
+/// against the current directory, but an absolute path has nothing to do with
+/// it, so never mention cwd there. The way forward is always a real command —
+/// never an example path the reader might paste verbatim.
 fn not_found_message(raw: &str, cwd: &Path) -> String {
-    let mut msg = format!(
-        "target '{raw}' does not exist (looked in {})",
-        cwd.display()
-    );
+    let mut msg = if Path::new(raw).is_absolute() {
+        format!("target '{raw}' does not exist")
+    } else {
+        format!(
+            "target '{raw}' does not exist (looked in {})",
+            cwd.display()
+        )
+    };
     // Running from the Burnbox checkout? Point at the bundled sample app.
     let sample = cwd.join("examples").join("hello-web");
     if sample.is_dir() {
         msg.push_str("\n  try the bundled sample: burnbox run examples/hello-web --open");
         return msg;
     }
-    // Anywhere else: say how to point at a real project.
-    msg.push_str("\n  pass the path to a repository or file, e.g. burnbox run /path/to/your-app --open");
+    // Anywhere else: point at the directory the reader is actually standing in.
+    msg.push_str("\n  run it from inside your project directory: burnbox run . --open");
     msg
 }
 
@@ -1077,7 +1084,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_target_error_says_where_it_looked_and_points_at_the_sample() {
+    fn missing_target_error_is_path_aware_and_never_a_placeholder() {
         // A directory that contains the bundled sample: point at it.
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let msg = not_found_message("./webapp", &repo);
@@ -1087,10 +1094,22 @@ mod tests {
             msg.contains("burnbox run examples/hello-web --open"),
             "must point at the bundled sample from the repo root: {msg}"
         );
-        // Anywhere else: no stale sample hint, just the generic path advice.
+        // Anywhere else: no stale sample hint, and the way forward is a real
+        // command, never a placeholder path the reader might paste verbatim.
         let elsewhere = std::env::temp_dir().join("bb-no-sample-here");
         let msg = not_found_message("./nope", &elsewhere);
-        assert!(msg.contains("pass the path to a repository or file"), "{msg}");
+        assert!(msg.contains("looked in"), "relative paths name the cwd: {msg}");
+        assert!(msg.contains("burnbox run . --open"), "{msg}");
         assert!(!msg.contains("examples/hello-web"), "{msg}");
+        assert!(!msg.contains("/path/to"), "no placeholder paths: {msg}");
+        // An absolute path has nothing to do with the cwd: never mention it.
+        let abs = not_found_message("/Users/someone/app", &elsewhere);
+        assert!(abs.contains("does not exist"), "{abs}");
+        assert!(
+            !abs.contains("looked in"),
+            "absolute paths must not mention cwd: {abs}"
+        );
+        assert!(!abs.contains("bb-no-sample-here"), "{abs}");
+        assert!(!abs.contains("/path/to"), "no placeholder paths: {abs}");
     }
 }

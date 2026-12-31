@@ -26,12 +26,18 @@ Every skipped path is listed in the receipt with its reason.
 
 ## Building an APK
 
+`cd` into the Android project, then run these as-is — `.` is the project, and
+`pull`/`undo` default to the most recent run:
+
 ```bash
-burnbox audit ./my-android-app
-burnbox run ./my-android-app --exec "./gradlew assembleDebug"
-burnbox pull <run-id> app/build/outputs/apk/debug/
-burnbox undo <run-id>
+burnbox audit .
+burnbox run . --exec "./gradlew assembleDebug"
+burnbox pull
+burnbox undo
 ```
+
+To bring back only one subtree, pass the run id (`burnbox ls` prints it) before
+the subpath; a bare `burnbox pull` copies back everything that changed.
 
 Each line stands alone — `#` is not a comment in interactive zsh unless
 `setopt interactive_comments` is enabled, so comments in a pasted block become
@@ -75,9 +81,9 @@ actually supports.
 ## Pulling artifacts safely
 
 - Only files that changed inside the sandbox appear in `burnbox diff`.
-- `burnbox pull <run-id> <subpath>` copies a reviewed subtree back; overwritten
-  host files are backed up to `~/.burnbox/backups/<run-id>/`.
-- `burnbox undo <run-id>` restores those backups and removes files the run added —
+- `burnbox pull` (optionally with a subpath) copies a reviewed subtree back;
+  overwritten host files are backed up under `~/.burnbox/backups/`.
+- `burnbox undo` restores those backups and removes files the run added —
   lossless.
 
 ## Phase 2 note

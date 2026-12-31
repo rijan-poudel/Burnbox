@@ -394,6 +394,13 @@ fn deny_response(stream: &mut TcpStream, status: &str, reason: &str) {
 }
 
 fn handle_client(mut client: TcpStream, policy: EgressPolicy) {
+    // The listener is non-blocking; on macOS/BSD the accepted socket inherits
+    // O_NONBLOCK (Linux clears it). Without this the 30s read timeout below is
+    // ignored and every read returns `WouldBlock` at once, so CONNECT tunnels
+    // close immediately on macOS.
+    if client.set_nonblocking(false).is_err() {
+        return;
+    }
     let _ = client.set_read_timeout(Some(Duration::from_secs(30)));
     let head = match read_request_head(&mut client) {
         Ok(h) if !h.is_empty() => h,
@@ -724,6 +731,25 @@ mod tests {
         let mut resp = String::new();
         client.read_to_string(&mut resp).unwrap();
         assert!(resp.contains("403 Forbidden"), "{resp}");
+        handle.stop();
+    }
+
+    /// The proxy's listener is non-blocking; on macOS/BSD the accepted socket
+    /// inherits O_NONBLOCK, so a client that connects and then takes a moment
+    /// to send its request must still be served (not dropped on WouldBlock).
+    #[test]
+    fn proxy_waits_for_a_client_that_connects_before_sending() {
+        use std::time::Duration;
+        let p = EgressPolicy::new(NetMode::Allowlist, vec![], vec![], "secret".into(), None);
+        let handle = ProxyHandle::spawn("127.0.0.1:0".parse().unwrap(), p).unwrap();
+        let mut client = TcpStream::connect(handle.addr).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        client
+            .write_all(b"CONNECT 127.0.0.1:80 HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n")
+            .unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+        assert!(resp.contains("403 Forbidden"), "proxy dropped a slow client: {resp:?}");
         handle.stop();
     }
 }
