@@ -746,6 +746,55 @@ fn reaper_cleans_dead_pid_manifests_and_preserves_live_runs() {
     let _ = fs::remove_dir_all(&home);
 }
 
+#[test]
+fn burn_reports_failure_and_keeps_the_manifest_when_the_vm_cannot_be_deleted() {
+    let home = unique_tmp("burn-fail-home");
+    let runs = home.join("state").join("runs");
+    fs::create_dir_all(&runs).unwrap();
+    let m = format!(
+        r#"{{"id":"bb-tartvm","target":"/tmp/t","tier":"linux","profile":"web","backend":"tart","pid":999999,"created_at":"2026-12-30T00:00:00Z","keep":true,"status":"kept","workdir":"{}","host_bind":"127.0.0.1","forwarded_ports":[],"egress_token":"t"}}"#,
+        runs.join("bb-tartvm").display()
+    );
+    fs::write(runs.join("bb-tartvm.json"), m).unwrap();
+    fs::create_dir_all(runs.join("bb-tartvm")).unwrap();
+
+    // A fake `tart` whose `delete` fails: burn must NOT claim success or drop
+    // the manifest (that would permanently leak the VM).
+    let bin = home.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let shim = bin.join("tart");
+    fs::write(
+        &shim,
+        "#!/bin/sh\nif [ \"$1\" = delete ]; then echo \"VM busy\" >&2; exit 1; fi\nexit 0\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let new_path = format!("{}:{old_path}", bin.display());
+    let out = Command::new(burnbox_bin())
+        .args(["burn", "bb-tartvm"])
+        .env("BURNBOX_HOME", &home)
+        .env("PATH", new_path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "burn must exit non-zero: {stdout} {stderr}");
+    assert!(
+        runs.join("bb-tartvm.json").exists(),
+        "manifest must be kept for a retry: {stdout} {stderr}"
+    );
+    assert!(
+        runs.join("bb-tartvm").exists(),
+        "workdir must not be removed before the VM is gone"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
 // ---------------------------------------------------------------------------
 // 8b. gc must never delete a base image, and a failed VM delete keeps the
 //     manifest for a retry (no silent leak).

@@ -560,23 +560,42 @@ impl CleanupGuard {
                 id = self.handle.id
             )
         } else {
-            let _ = self.backend.destroy(&self.handle);
-            if let Some(m) = &self.manifest {
-                let mut burned = m.clone();
-                burned.status = RunStatus::Burned;
-                let _ = state::save_manifest(&burned);
-                let path = state::manifest_path(&burned.id).ok();
-                if let Some(p) = path {
-                    let _ = std::fs::remove_file(p);
+            // If the sandbox cannot be destroyed (tart missing, delete refused,
+            // I/O error) the manifest MUST survive: it is the only record of
+            // which VM to delete, and `burnbox gc` / `burnbox burn` will retry.
+            match self.backend.destroy(&self.handle) {
+                Ok(()) => {
+                    if let Some(m) = &self.manifest {
+                        let mut burned = m.clone();
+                        burned.status = RunStatus::Burned;
+                        let _ = state::save_manifest(&burned);
+                        let path = state::manifest_path(&burned.id).ok();
+                        if let Some(p) = path {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                    let runs_root = state::state_dir().ok();
+                    if let Some(root) = runs_root {
+                        if self.workdir.starts_with(&root) && self.workdir != root {
+                            let _ = burnbox_safety::safefs::remove_under(&root, &self.workdir);
+                        }
+                    }
+                    format!("burned sandbox {} ({reason})", self.handle.id)
+                }
+                Err(e) => {
+                    // Keep the manifest; mark it so `gc` knows it is an orphan.
+                    if let Some(m) = &self.manifest {
+                        let mut orphaned = m.clone();
+                        orphaned.status = RunStatus::Running;
+                        let _ = state::save_manifest(&orphaned);
+                    }
+                    ui::warn_line(&format!(
+                        "could not destroy sandbox {} ({e}); its manifest is kept so `burnbox gc` retries",
+                        self.handle.id
+                    ));
+                    format!("burn FAILED for {} ({reason})", self.handle.id)
                 }
             }
-            let runs_root = state::state_dir().ok();
-            if let Some(root) = runs_root {
-                if self.workdir.starts_with(&root) && self.workdir != root {
-                    let _ = burnbox_safety::safefs::remove_under(&root, &self.workdir);
-                }
-            }
-            format!("burned sandbox {} ({reason})", self.handle.id)
         };
         let ms = started.elapsed().as_millis();
         ui::ok_line(&report_line);

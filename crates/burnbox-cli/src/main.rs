@@ -531,17 +531,14 @@ pub fn burn_outcome(args: &cli::BurnArgs) -> BurnOutcome {
                 out.rc = 1;
                 continue;
             }
-            if std::env::var("PATH")
-                .unwrap_or_default()
-                .split(':')
-                .any(|d| Path::new(d).join("tart").is_file())
-            {
-                let _ = std::process::Command::new("tart")
-                    .args(["stop", &vm])
-                    .status();
-                let _ = std::process::Command::new("tart")
-                    .args(["delete", &vm])
-                    .status();
+            // If tart is missing or the delete fails, keep the manifest: it is
+            // the only record of which VM still exists, so a later
+            // `burnbox burn` / `burnbox gc` (with tart present) can finish the
+            // job. Reporting "burned" for a VM that is still running is a lie.
+            if let Err(e) = warm::stop_and_delete_vm(&vm) {
+                out.warnings.push(format!("{vm}: {e} (manifest kept for retry)"));
+                out.rc = 1;
+                continue;
             }
         }
         if m.workdir.starts_with(&runs_root) && m.workdir != runs_root {
