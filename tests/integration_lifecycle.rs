@@ -999,3 +999,103 @@ fn cli_run_accepts_exec_and_returns_command_exit_code() {
     assert!(remaining.is_empty(), "exec path must not leave manifests");
     let _ = fs::remove_dir_all(&home);
 }
+
+// ---------------------------------------------------------------------------
+// 12. Tart driver argv regression (fake `tart` shim; no VM needed)
+// ---------------------------------------------------------------------------
+
+/// A fake `tart` that mimics tart 2.43.0's `tart exec` argument handling:
+/// `.captureForPassthrough` captures a literal `--` as `command[0]` (the guest
+/// agent then exits 125 with no output), and stdin is only forwarded when `-i`
+/// is passed. This reproduces the exact `sync_in: ... failed:` (empty) failure
+/// a real first boot hit, without needing a VM. It redirects the guest
+/// workspace root to a temp dir so the test never touches the host filesystem.
+#[cfg(unix)]
+#[test]
+fn tart_sync_in_works_with_a_tart_shim_that_mimics_real_argument_parsing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = unique_tmp("tart-shim");
+    let home = dir.join("guest-home");
+    let guest_ws = dir.join("guest-ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&guest_ws).unwrap();
+    let shim = dir.join("tart");
+    fs::write(
+        &shim,
+        r#"#!/bin/sh
+if [ "$1" = "exec" ]; then
+  shift
+  interactive=0
+  if [ "$1" = "-i" ]; then interactive=1; shift; fi
+  vm="$1"; shift
+  if [ "$1" = "--" ]; then
+    # captureForPassthrough captures the terminator: the guest tries to exec "--"
+    exit 125
+  fi
+  if [ "$1" = "/bin/sh" ] && [ "$2" = "-c" ]; then
+    script=$(printf '%s' "$3" | sed "s|WS=/workspace|WS=$BB_GUEST_WS|")
+    if [ "$interactive" = "1" ]; then
+      exec /bin/sh -c "$script"
+    fi
+    exec /bin/sh -c "$script" </dev/null
+  fi
+  exit 0
+fi
+exit 0
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // PATH/HOME are process-global; serialize against other tests that read them.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let old_home = std::env::var("HOME").unwrap_or_default();
+    let old_ws = std::env::var("BB_GUEST_WS").ok();
+    std::env::set_var("PATH", format!("{}:{}", dir.display(), old_path));
+    std::env::set_var("HOME", &home);
+    std::env::set_var("BB_GUEST_WS", &guest_ws);
+
+    let backend = burnbox_backend::tart::TartBackend::new();
+    let (tar, _report) = sanitize_to_tar(&fixture_dir(), SanitizeOptions::default()).unwrap();
+    let mut meta = BTreeMap::new();
+    meta.insert("workspace".to_string(), "/workspace".to_string());
+    let handle = burnbox_backend::traits::InstanceHandle {
+        id: "bb-shim".into(),
+        backend: "tart".into(),
+        workdir: dir.join("work"),
+        vm_name: Some("burnbox-bb-shim".into()),
+        pid: None,
+        guest_ip: None,
+        meta,
+    };
+    let res = backend.sync_in(&handle, &tar);
+    // Also run `exec` through the same shim to check argv + cwd handling end to end.
+    let exec_res = backend.exec(&handle, "pwd && ls", &[], "/workspace");
+
+    // Restore env before assertions so a panic cannot leak state.
+    std::env::set_var("PATH", &old_path);
+    std::env::set_var("HOME", &old_home);
+    match old_ws {
+        Some(v) => std::env::set_var("BB_GUEST_WS", v),
+        None => std::env::remove_var("BB_GUEST_WS"),
+    }
+
+    res.expect("sync_in must succeed through the shim (i.e. no `--`, stdin forwarded)");
+    // The sanitized fixture landed in the guest workspace root.
+    assert!(
+        guest_ws.join("src/main.rs").is_file(),
+        "expected synced fixture files under {}",
+        guest_ws.display()
+    );
+    assert!(!guest_ws.join(".env").exists(), "secrets must never sync");
+    let out = exec_res.expect("exec must succeed through the shim");
+    assert_eq!(out.exit_code, 0);
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains(&guest_ws.display().to_string()),
+        "exec must cd to the workspace root, got: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
