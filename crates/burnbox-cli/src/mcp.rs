@@ -26,7 +26,7 @@ use burnbox_core::util::Json;
 use burnbox_safety::pull::{compute_diff, pull_changes, render_diff};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::Instant;
@@ -1422,7 +1422,10 @@ pub fn cmd_mcp(args: &McpArgs) -> i32 {
     let mut line = String::new();
     let rc = loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        let mut overlong = false;
+        // Bounded read: a client streaming megabytes without a newline must
+        // get an error, not exhaust server memory.
+        match read_line_bounded(&mut reader, &mut line) {
             Ok(0) => {
                 // EOF: the client hung up. Burn everything we started.
                 break 0;
@@ -1437,9 +1440,20 @@ pub fn cmd_mcp(args: &McpArgs) -> i32 {
                     }
                 }
             }
-            Err(e) => {
+            Err(LineReadError::TooLong) => {
+                overlong = true;
+            }
+            Err(LineReadError::Io(e)) => {
                 eprintln!("burnbox mcp: read error: {e}");
                 break 1;
+            }
+        }
+        if overlong {
+            let msg = format!(
+                "{{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{{\"code\":{PARSE_ERROR},\"message\":\"input line exceeds {MAX_LINE_BYTES} bytes\"}}}}"
+            );
+            if writeln!(writer, "{msg}").is_err() || writer.flush().is_err() {
+                break 0;
             }
         }
         if stop_requested() {
@@ -1456,6 +1470,52 @@ pub fn cmd_mcp(args: &McpArgs) -> i32 {
     }
     sig::uninstall();
     rc
+}
+
+/// Largest single JSON-RPC line accepted from a client (4 MiB). The biggest
+/// legitimate request is a `pull` apply with a long path list.
+const MAX_LINE_BYTES: u64 = 4 * 1024 * 1024;
+
+enum LineReadError {
+    TooLong,
+    Io(std::io::Error),
+}
+
+/// Reads one newline-terminated line, refusing to buffer more than
+/// `MAX_LINE_BYTES`. Returns the number of bytes consumed (`0` on EOF): on an
+/// overlong line the rest of the line is drained so the stream stays framed.
+fn read_line_bounded<R: std::io::BufRead>(
+    reader: &mut R,
+    out: &mut String,
+) -> Result<usize, LineReadError> {
+    let mut raw: Vec<u8> = Vec::new();
+    let mut too_long = false;
+    loop {
+        let mut byte = [0u8; 1];
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if raw.len() as u64 >= MAX_LINE_BYTES {
+                    too_long = true;
+                    continue;
+                }
+                raw.push(byte[0]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(LineReadError::Io(e)),
+        }
+    }
+    if raw.is_empty() && !too_long {
+        return Ok(0);
+    }
+    if too_long {
+        return Err(LineReadError::TooLong);
+    }
+    *out = String::from_utf8_lossy(&raw).into_owned();
+    Ok(raw.len())
 }
 
 /// Burns one sandbox id through the same code path as `burnbox burn <id>`,

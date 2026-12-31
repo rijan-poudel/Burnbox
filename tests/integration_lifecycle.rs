@@ -1508,6 +1508,54 @@ fn portmap_idle_roundtrip_is_not_poll_delayed() {
     );
 }
 
+#[test]
+fn mcp_stdio_rejects_an_overlong_line_and_keeps_the_stream_framed() {
+    let home = unique_tmp("mcp-overlong");
+    let mut c = McpClient::spawn(&home, &[]);
+    // initialize first so we know the server is live
+    let v = c
+        .send(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        .expect("initialize");
+    assert!(rpc_result(&v).get("serverInfo").is_some());
+
+    // Send a single line larger than the server's 4 MiB cap, then a ping.
+    let stdin = c.stdin.as_mut().unwrap();
+    stdin.write_all(b"\"").unwrap();
+    let chunk = vec![b'x'; 64 * 1024];
+    for _ in 0..80 {
+        stdin.write_all(&chunk).unwrap();
+    }
+    stdin.write_all(b"\"\n").unwrap();
+    stdin.flush().unwrap();
+
+    // The server must answer the overlong line with a -32700 parse error,
+    // claim id=null, and still process the next request correctly.
+    use std::io::BufRead;
+    let mut resp = String::new();
+    c.stdout.read_line(&mut resp).unwrap();
+    let v = burnbox_core::util::Json::parse(resp.trim()).expect("json error response");
+    assert!(
+        v.get("error")
+            .and_then(|e| e.get("code"))
+            .and_then(|c| c.as_i64())
+            .is_some(),
+        "overlong line must yield a JSON-RPC error: {}",
+        v.to_json_string()
+    );
+    let v = c
+        .send(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)
+        .expect("ping after overlong line");
+    assert_eq!(
+        v.get("id").and_then(|i| i.as_i64()),
+        Some(2),
+        "the stream must stay framed after an overlong line: {}",
+        v.to_json_string()
+    );
+    assert_eq!(rpc_result(&v).to_json_string(), "{}");
+    drop(c);
+    let _ = fs::remove_dir_all(&home);
+}
+
 // ---------------------------------------------------------------------------
 // 12. Tart driver argv regression (fake `tart` shim; no VM needed)
 // ---------------------------------------------------------------------------

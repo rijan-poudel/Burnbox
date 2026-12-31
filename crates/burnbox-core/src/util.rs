@@ -189,6 +189,7 @@ impl Json {
         let mut p = JsonParser {
             bytes: input.as_bytes(),
             pos: 0,
+            depth: 0,
         };
         p.skip_ws();
         let v = p.value()?;
@@ -216,9 +217,15 @@ pub fn write_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
+/// Maximum container nesting accepted by the parser. Deeply nested input
+/// (`[[[[…`) from an untrusted MCP client or a corrupt manifest would
+/// otherwise recurse until the stack overflows.
+const MAX_JSON_DEPTH: usize = 64;
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -243,8 +250,8 @@ impl<'a> JsonParser<'a> {
     fn value(&mut self) -> Result<Json, String> {
         self.skip_ws();
         match self.peek() {
-            Some(b'{') => self.object(),
-            Some(b'[') => self.array(),
+            Some(b'{') => self.enter(b'{'),
+            Some(b'[') => self.enter(b'['),
             Some(b'"') => self.string().map(Json::Str),
             Some(b't') => self.literal("true", Json::Bool(true)),
             Some(b'f') => self.literal("false", Json::Bool(false)),
@@ -252,6 +259,23 @@ impl<'a> JsonParser<'a> {
             Some(b'-' | b'0'..=b'9') => self.number(),
             _ => Err(format!("unexpected JSON byte at {}", self.pos)),
         }
+    }
+    /// Bounds container nesting before recursing.
+    fn enter(&mut self, open: u8) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!(
+                "JSON nested deeper than {MAX_JSON_DEPTH} levels at byte {}",
+                self.pos
+            ));
+        }
+        self.depth += 1;
+        let out = if open == b'{' {
+            self.object()
+        } else {
+            self.array()
+        };
+        self.depth -= 1;
+        out
     }
     fn literal(&mut self, lit: &str, val: Json) -> Result<Json, String> {
         if self.bytes[self.pos..].starts_with(lit.as_bytes()) {
@@ -809,6 +833,26 @@ mod tests {
         let v = Json::Obj(obj);
         let encoded = v.to_json_string();
         assert_eq!(Json::parse(&encoded).unwrap(), v);
+    }
+
+    #[test]
+    fn json_refuses_deep_nesting_instead_of_overflowing_the_stack() {
+        // A hostile MCP client could send this; it must be a parse error, not
+        // a stack overflow / abort.
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        let err = Json::parse(&deep).unwrap_err();
+        assert!(err.contains("nested"), "expected a nesting error: {err}");
+        let deep_obj = format!(
+            "{}1{}",
+            "{\"a\":".repeat(10_000),
+            "}".repeat(10_000)
+        );
+        assert!(Json::parse(&deep_obj).is_err());
+        // 64 levels is the documented ceiling: one below parses, one above fails.
+        let ok = format!("{}1{}", "[".repeat(64), "]".repeat(64));
+        assert!(Json::parse(&ok).is_ok());
+        let too_deep = format!("{}1{}", "[".repeat(65), "]".repeat(65));
+        assert!(Json::parse(&too_deep).is_err());
     }
 
     #[test]
