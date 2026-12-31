@@ -1460,16 +1460,44 @@ pub fn cmd_mcp(args: &McpArgs) -> i32 {
             break 0;
         }
     };
-    // Clean shutdown: burn any sandbox this server left alive.
-    let owned = server.owned.clone();
-    for id in &owned {
-        let _ = burn_one(id);
+    // Clean shutdown: burn any sandbox this server left alive. A burn that
+    // failed is reported and makes the exit non-zero — "burned on exit" must
+    // never be printed for a sandbox whose VM survived (its manifest is kept,
+    // so `burnbox gc` retries).
+    let (burned, failed) = burn_owned_on_exit(&server.owned);
+    for (id, err) in &failed {
+        eprintln!("burnbox mcp: could not burn {id} on exit: {err}");
     }
-    if !owned.is_empty() {
-        eprintln!("burnbox mcp: {}", describe_owned(&server));
+    if !burned.is_empty() {
+        eprintln!("burnbox mcp: burned on exit: {}", burned.join(", "));
+    }
+    if !failed.is_empty() {
+        eprintln!(
+            "burnbox mcp: kept for `burnbox gc`: {}",
+            failed
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
     sig::uninstall();
-    rc
+    if failed.is_empty() { rc } else { 1 }
+}
+
+/// Burns every sandbox this server still owns, returning `(burned_ids,
+/// (id, error) pairs)`. A failed burn keeps its manifest so `burnbox gc`
+/// retries — the caller must not report it as burned.
+pub fn burn_owned_on_exit(owned: &[String]) -> (Vec<String>, Vec<(String, String)>) {
+    let mut burned = Vec::new();
+    let mut failed = Vec::new();
+    for id in owned {
+        match burn_one(id) {
+            None => burned.push(id.clone()),
+            Some(err) => failed.push((id.clone(), err)),
+        }
+    }
+    (burned, failed)
 }
 
 /// Largest single JSON-RPC line accepted from a client (4 MiB). The biggest
@@ -1552,14 +1580,6 @@ fn pulled_snapshot(m: &burnbox_core::types::RunManifest) -> Option<PathBuf> {
     } else {
         None
     }
-}
-
-/// Snapshot for the on-exit burn summary (`burnbox mcp` prints this to stderr).
-pub fn describe_owned(server: &McpServer) -> String {
-    if server.owned.is_empty() {
-        return "no sandboxes owned".into();
-    }
-    format!("burned on exit: {}", server.owned.join(", "))
 }
 
 #[cfg(test)]
@@ -1998,6 +2018,69 @@ mod tests {
         assert!(text.contains("base images untouched"), "{text}");
         assert!(!runs.join("bb-ish.json").exists(), "manifest removed");
         assert!(!workdir.exists(), "workdir removed");
+        match prev {
+            Some(p) => std::env::set_var("BURNBOX_HOME", p),
+            None => std::env::remove_var("BURNBOX_HOME"),
+        }
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn exit_burn_reports_a_failed_vm_delete_instead_of_claiming_success() {
+        let _guard = env_lock();
+        let home = tmp_home("exit-burn-fail");
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let shim = bin.join("tart");
+        fs::write(
+            &shim,
+            "#!/bin/sh\nif [ \"$1\" = delete ]; then echo busy >&2; exit 1; fi\nexit 0\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_path = std::env::var("PATH").unwrap_or_default();
+        std::env::set_var("PATH", format!("{}:{old_path}", bin.display()));
+        let prev = std::env::var_os("BURNBOX_HOME");
+        std::env::set_var("BURNBOX_HOME", &home);
+
+        let workdir = home.join("state").join("runs").join("bb-tart-fail");
+        fs::create_dir_all(&workdir).unwrap();
+        let m = burnbox_core::types::RunManifest {
+            id: "bb-tart-fail".into(),
+            target: PathBuf::from("/tmp"),
+            tier: Tier::Linux,
+            profile: Profile::Agent,
+            backend: "tart".into(),
+            pid: 999_999,
+            created_at: now_iso8601(),
+            keep: false,
+            status: RunStatus::Kept,
+            workdir: workdir.clone(),
+            host_bind: "127.0.0.1".parse().unwrap(),
+            forwarded_ports: vec![],
+            egress_token: "tok".into(),
+            parent: Some("warm-tartfail1".into()),
+            vm_name: Some("burnbox-warm-tartfail1".into()),
+        };
+        let runs = home.join("state").join("runs");
+        fs::create_dir_all(&runs).unwrap();
+        fs::write(runs.join("bb-tart-fail.json"), m.to_json()).unwrap();
+
+        let owned = vec!["bb-tart-fail".to_string()];
+        let (burned, failed) = burn_owned_on_exit(&owned);
+        assert!(burned.is_empty(), "must not claim a burned VM: {burned:?}");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(failed[0].1.contains("tart"), "{failed:?}");
+        assert!(
+            runs.join("bb-tart-fail.json").exists(),
+            "manifest kept so `burnbox gc` retries the delete"
+        );
+
+        std::env::set_var("PATH", old_path);
         match prev {
             Some(p) => std::env::set_var("BURNBOX_HOME", p),
             None => std::env::remove_var("BURNBOX_HOME"),
