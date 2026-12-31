@@ -316,7 +316,10 @@ What is still true in MCP mode:
   `burnbox run` a SIGTERM, letting its own cleanup burn the sandbox; the call
   returns `refused: burnbox run did not complete …` with a timeout error code.
 - **Clean burn on exit and on EOF.** Sandboxes the server created are burned when
-  the client closes stdin (EOF) and on SIGINT/SIGTERM; nothing is left running.
+  the client closes stdin (EOF) and on SIGINT/SIGTERM. A burn that fails (e.g.
+  `tart delete` refused) is reported and makes the exit non-zero — the manifest
+  is kept so `burnbox gc` retries, and the server never claims "burned on exit"
+  for a VM that survived.
 - **`pull` never writes by default.** It previews (which files would change);
   only `dry_run:false` applies, with the baseline conflict check + backup, so
   `burnbox undo <run-id>` restores the host.
