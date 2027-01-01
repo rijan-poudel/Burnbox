@@ -1,0 +1,64 @@
+name: Homebrew tap
+
+# Refresh rijan-poudel/homebrew-tap/Formula/burnbox.rb for a published release
+# without checking anything out by hand:
+#   * Actions -> Homebrew tap -> Run workflow (version defaults to the latest
+#     release), or: gh workflow run homebrew-tap.yml -f version=0.2.0
+#   * and once per repository: add the HOMEBREW_TAP_TOKEN secret (a token with
+#     contents:write on rijan-poudel/homebrew-tap — e.g. a fine-grained PAT
+#     limited to that repository). The release workflow's homebrew-formula job
+#     uses the same secret to push the tap after each release automatically.
+#
+# The workflow only reads the published release (SHA256SUMS, or the Releases
+# API asset digest as a fallback) and to the tap repository; it never touches
+# this repository's files.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version to publish the formula for, e.g. 0.2.0 (defaults to the latest release)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  tap:
+    name: push the formula to the tap
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve the version
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          VERSION="${INPUT_VERSION#v}"
+          if [ -z "$VERSION" ]; then
+            VERSION="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q .tagName | sed 's/^v//')"
+          fi
+          case "$VERSION" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "expected a version like 0.2.0 (got '$VERSION')" >&2; exit 1 ;;
+          esac
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "formula for burnbox $VERSION"
+
+      - name: Push the formula to rijan-poudel/homebrew-tap
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -eu
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error title=HOMEBREW_TAP_TOKEN missing::Add a repository secret HOMEBREW_TAP_TOKEN (a token with contents:write on rijan-poudel/homebrew-tap), then re-run. Or run 'sh scripts/update_formula.sh $VERSION --tap' locally with a gh login that can write the tap."
+            exit 1
+          fi
+          sh scripts/update_formula.sh "$VERSION" --tap
