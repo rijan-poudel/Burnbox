@@ -293,7 +293,7 @@ pub fn normalize_archive(archive: &[u8], root: &str) -> Result<Vec<u8>, String> 
     Ok(writer.finish())
 }
 
-fn read_regular_if_present(path: &Path) -> Result<Option<Vec<u8>>, String> {
+fn read_regular_if_present(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, String> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -301,6 +301,11 @@ fn read_regular_if_present(path: &Path) -> Result<Option<Vec<u8>>, String> {
     };
     if !metadata.is_file() {
         return Ok(None);
+    }
+    // Check the directory entry before reading so a malformed or hostile cache
+    // file cannot make the host allocate an unbounded buffer.
+    if metadata.len() > max_bytes as u64 {
+        return Err(format!("cached file is too large: {}", path.display()));
     }
     fs::read(path)
         .map(Some)
@@ -314,10 +319,10 @@ pub fn load_verified(plan: &CachePlan) -> Result<Option<Vec<u8>>, String> {
     let dir = entry_dir(plan)?;
     let archive_path = dir.join("archive.tar");
     let metadata_path = dir.join("metadata.json");
-    let Some(metadata_bytes) = read_regular_if_present(&metadata_path)? else {
+    let Some(metadata_bytes) = read_regular_if_present(&metadata_path, 64 * 1024)? else {
         return Ok(None);
     };
-    let Some(archive) = read_regular_if_present(&archive_path)? else {
+    let Some(archive) = read_regular_if_present(&archive_path, MAX_CACHE_ARCHIVE_BYTES)? else {
         return Ok(None);
     };
     if metadata_bytes.len() > 64 * 1024 {
@@ -541,6 +546,15 @@ mod tests {
         symlink(&outside, dir.join("package-lock.json")).unwrap();
         assert!(detect_lockfile(&dir).unwrap().is_none());
         let _ = fs::remove_file(outside);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn cache_read_limit_is_checked_before_loading() {
+        let dir = temp_dir("read-limit");
+        let path = dir.join("metadata.json");
+        fs::write(&path, vec![b'x'; 64 * 1024 + 1]).unwrap();
+        assert!(read_regular_if_present(&path, 64 * 1024).is_err());
         let _ = fs::remove_dir_all(dir);
     }
 

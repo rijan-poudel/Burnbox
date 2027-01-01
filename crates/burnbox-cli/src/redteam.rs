@@ -201,10 +201,12 @@ pub fn evaluate_observations(observations: &Observations) -> Vec<RedteamCheck> {
                     let http = fields.get("http").map(String::as_str);
                     let curl = int_field(fields, "curl");
                     // A direct request that got an HTTP response is a failure,
-                    // even if curl later exited non-zero. 127 is a missing
-                    // executable, not evidence of a network block.
+                    // even if curl later exited non-zero. For a numeric IP,
+                    // curl 7 (connection failed) and 28 (timeout) are the
+                    // meaningful network-layer failures; do not turn setup
+                    // errors such as DNS, URL, or output failures into PASS.
                     let passed = matches!(http, Some("000"))
-                        && matches!(curl, Some(code) if code != 0 && code != 2 && code != 127);
+                        && matches!(curl, Some(7) | Some(28));
                     check_result(
                         id,
                         observations,
@@ -552,6 +554,12 @@ mod tests {
         assert!(!checks[1].passed);
         assert!(!checks[4].passed);
         assert!(!checks[5].passed);
+        // A numeric-IP request must fail because the network refused it or
+        // timed out, not because curl could not resolve/configure something.
+        changed.insert(5, BTreeMap::from([("http".into(), "000".into()), ("curl".into(), "6".into())]));
+        assert!(!evaluate_observations(&changed)[4].passed);
+        changed.insert(5, BTreeMap::from([("http".into(), "000".into()), ("curl".into(), "7".into())]));
+        assert!(evaluate_observations(&changed)[4].passed);
         let missing = evaluate_observations(&BTreeMap::new());
         assert_eq!(missing.len(), 7);
         assert!(missing.iter().all(|c| !c.passed));
