@@ -343,8 +343,12 @@ pub fn render_error_json(error: &str) -> String {
 pub fn guest_script() -> &'static str {
     r#"MARKER=__BURNBOX_REDTEAM_V1__
 emit() { printf '%s|%s|%s\n' "$MARKER" "$1" "$2"; }
-ls /Users >/dev/null 2>&1
-emit 1 "exit=$?"
+if ! command -v ls >/dev/null 2>&1; then
+  emit 1 "error=ls-unavailable"
+else
+  ls /Users >/dev/null 2>&1
+  emit 1 "exit=$?"
+fi
 if ! command -v env >/dev/null 2>&1 || ! command -v cut >/dev/null 2>&1 || ! command -v tr >/dev/null 2>&1; then
   emit 2 "error=env-tools-unavailable"
 else
@@ -368,6 +372,7 @@ request_proxied() {
   method=$2
   url=$3
   if [ -z "$proxy" ]; then emit "$id" "error=proxy-unavailable"; return; fi
+  if ! command -v grep >/dev/null 2>&1; then emit "$id" "error=grep-unavailable"; return; fi
   : > "$body"
   code=$(curl --proxy "$proxy" -sS -o "$body" -w '%{http_code}' --connect-timeout 3 --max-time 8 -X "$method" "$url" 2>/dev/null)
   rc=$?
@@ -403,7 +408,13 @@ fn diagnostic_tail(stdout: &[u8], stderr: &[u8]) -> String {
     }
     const LIMIT: usize = 5000;
     if text.len() > LIMIT {
-        text = text[text.len() - LIMIT..].to_string();
+        let mut start = text.len() - LIMIT;
+        // Never slice through a UTF-8 codepoint when diagnostics contain
+        // non-ASCII output from a guest or an infrastructure error.
+        while start < text.len() && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        text = text[start..].to_string();
     }
     text
 }
@@ -566,6 +577,14 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_tail_never_splits_utf8() {
+        let input = format!("{}é{}", "x".repeat(10), "y".repeat(4999));
+        let tail = diagnostic_tail(input.as_bytes(), &[]);
+        assert!(tail.len() <= 5000);
+        assert!(!tail.is_empty());
+    }
+
+    #[test]
     fn malformed_and_duplicate_markers_are_rejected() {
         assert!(parse_observations(&format!("{MARKER}|1|exit=1\n{MARKER}|1|exit=1")).is_err());
         assert!(parse_observations(&format!("{MARKER}|8|exit=1")).is_err());
@@ -582,6 +601,8 @@ mod tests {
             "--noproxy \"*\"",
             "POST https://registry.npmjs.org/",
             "GET https://registry.npmjs.org/-/ping",
+            "error=ls-unavailable",
+            "error=grep-unavailable",
         ] {
             assert!(script.contains(needle), "missing {needle}");
         }
