@@ -237,6 +237,21 @@ reported as missing). On macOS use `shasum -a 256 -c -` in place of `sha256sum
 -c -`, and swap `burnbox-linux-x86_64.tar.gz` for `burnbox-darwin-arm64.tar.gz`
 or `burnbox-linux-arm64.tar.gz`.
 
+### If `burnbox --version` still shows an older version
+
+The installer writes to `~/.local/bin/burnbox`, but a shell runs whichever
+`burnbox` comes **first** on `PATH`. If an older copy sits earlier — typically
+`/opt/homebrew/bin/burnbox` from an earlier `brew install` — `burnbox`
+keeps running that one. `burnbox doctor` names both the binary answering and
+the shadowing one; the fix is one of:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH" && hash -r
+rm /opt/homebrew/bin/burnbox
+```
+
+`hash -r` clears the shell's cached command path (zsh: `rehash`).
+
 ### After installing: prepare the host for Tier 2/3
 
 Tier 2/3 boots a real Linux microVM and needs Tart, Softnet (with its SUID bit)

@@ -299,6 +299,10 @@ esac
 OTHER="$(command -v "$BIN_NAME" 2>/dev/null || true)"
 if [ -n "$OTHER" ] && [ "$OTHER" != "$PREFIX/$BIN_NAME" ]; then
     say "  note: another $BIN_NAME earlier on your PATH: $OTHER"
+    say "        ($(version_of "$OTHER"))"
+    say "        your shell will run THAT one until $PREFIX is ahead of it on PATH:"
+    say "        export PATH=\"$PREFIX:\$PATH\" && hash -r"
+    say "        or remove the other copy: rm \"$OTHER\""
 fi
 
 # ------------------------------------------------------------------ --setup
