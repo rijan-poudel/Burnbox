@@ -2,11 +2,13 @@
 //! scripts, and AI agents.
 
 mod bench;
+mod cache;
 mod cli;
 mod doctor;
 mod mcp;
 mod warm;
 mod setup;
+mod redteam;
 mod run;
 mod state;
 mod ui;
@@ -55,6 +57,7 @@ fn main() -> ExitCode {
         cli::Command::Gc(args) => cmd_gc(&args),
         cli::Command::Warm(args) => warm::cmd_warm(&args),
         cli::Command::Bench(args) => bench::cmd_bench(&args),
+        cli::Command::Redteam(args) => redteam::cmd_redteam(&args),
         cli::Command::Mcp(args) => mcp::cmd_mcp(&args),
         cli::Command::McpHelp => {
             print!("{}", cli::MCP_HELP_TEXT);

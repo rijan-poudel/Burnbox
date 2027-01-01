@@ -478,6 +478,7 @@ impl McpServer {
             fast: run_req.fast,
             timings: false,
             no_warm: false,
+            no_cache: false,
         };
         let started = Instant::now();
         if run_args.dry_run {

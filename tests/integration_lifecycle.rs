@@ -2487,3 +2487,149 @@ fn diff_and_pull_work_on_a_tart_run_that_only_has_the_guest_export() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&target);
 }
+
+// ---------------------------------------------------------------------------
+// Round 8: live-redteam report orchestration and lockfile dependency cache
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cli_redteam_json_has_seven_verdicts_and_burns_the_disposable_run() {
+    let home = unique_tmp("redteam-json-home");
+    let out = Command::new(burnbox_bin())
+        .args(["redteam", "--json"])
+        .env("BURNBOX_HOME", &home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout={stdout} stderr={stderr}");
+    assert_eq!(stdout.trim().lines().count(), 1, "JSON must be one document: {stdout}");
+    let value = burnbox_core::util::Json::parse(stdout.trim()).unwrap();
+    assert_eq!(value.get("passed").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(value.get("burned").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(value.get("run_ok").and_then(|v| v.as_bool()), Some(true));
+    assert_eq!(value.get("backend").and_then(|v| v.as_str()), Some("mock"));
+    let checks = value.get("checks").and_then(|v| v.as_arr()).unwrap();
+    assert_eq!(checks.len(), 7);
+    for (index, check) in checks.iter().enumerate() {
+        assert_eq!(check.get("id").and_then(|v| v.as_i64()), Some(index as i64 + 1));
+        assert_eq!(check.get("status").and_then(|v| v.as_str()), Some("PASS"));
+        assert_eq!(check.get("passed").and_then(|v| v.as_bool()), Some(true));
+    }
+    let runs = home.join("state").join("runs");
+    let remaining: Vec<_> = fs::read_dir(&runs)
+        .map(|rd| rd.flatten().filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json")).collect())
+        .unwrap_or_default();
+    assert!(remaining.is_empty(), "redteam must auto-burn: {remaining:?}");
+
+    // The human renderer is a table, not just the JSON path.
+    let human = Command::new(burnbox_bin())
+        .arg("redteam")
+        .env("BURNBOX_HOME", &home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&human.stdout);
+    assert!(human.status.success(), "{text}");
+    assert!(text.contains("PASS") && text.contains("RESULT: 7/7"), "{text}");
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cli_redteam_mock_failure_is_nonzero_and_json_is_still_parseable() {
+    let home = unique_tmp("redteam-fail-home");
+    let out = Command::new(burnbox_bin())
+        .args(["redteam", "--json"])
+        .env("BURNBOX_HOME", &home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("BURNBOX_MOCK_REDTEAM_SCENARIO", "fail")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stdout={stdout} stderr={stderr}");
+    let value = burnbox_core::util::Json::parse(stdout.trim()).unwrap();
+    assert_eq!(value.get("passed").and_then(|v| v.as_bool()), Some(false));
+    let checks = value.get("checks").and_then(|v| v.as_arr()).unwrap();
+    assert_eq!(checks.len(), 7);
+    assert!(checks.iter().any(|c| c.get("status").and_then(|v| v.as_str()) == Some("FAIL")));
+    let _ = fs::remove_dir_all(&home);
+}
+
+#[test]
+fn cli_lockfile_cache_stores_then_reuses_and_no_cache_bypasses_it() {
+    let home = unique_tmp("dependency-cache-home");
+    let target = unique_tmp("dependency-cache-target");
+    fs::write(target.join("package.json"), "{\"name\":\"cache-test\"}\n").unwrap();
+    fs::write(target.join("package-lock.json"), "{\"lockfileVersion\":3}\n").unwrap();
+    fs::write(target.join("index.js"), "console.log('cache-test')\n").unwrap();
+
+    let run = |extra: &[&str]| {
+        let mut command = Command::new(burnbox_bin());
+        command
+            .arg("run")
+            .arg(&target)
+            .args(["--tier", "linux", "--profile", "agent", "--exec", "echo cache-test", "--timings"])
+            .args(extra)
+            .env("BURNBOX_HOME", &home)
+            .env("BURNBOX_USE_MOCK", "1")
+            .env("NO_COLOR", "1");
+        command.output().unwrap()
+    };
+
+    let first = run(&[]);
+    let first_out = String::from_utf8_lossy(&first.stdout);
+    assert!(first.status.success(), "first run: {first_out} {}", String::from_utf8_lossy(&first.stderr));
+    assert!(first_out.contains("dependency cache stored"), "{first_out}");
+    assert!(first_out.contains("dependency_cache"), "{first_out}");
+    let cache = home.join("cache");
+    let entries: Vec<_> = fs::read_dir(&cache).unwrap().flatten().collect();
+    assert_eq!(entries.len(), 1, "one lockfile/source key: {entries:?}");
+    assert!(entries[0].path().join("archive.tar").is_file());
+    assert!(entries[0].path().join("metadata.json").is_file());
+
+    let second = run(&[]);
+    let second_out = String::from_utf8_lossy(&second.stdout);
+    assert!(second.status.success(), "second run: {second_out}");
+    assert!(second_out.contains("dependency cache hit"), "{second_out}");
+
+    // Opting out must not even recreate a removed cache directory.
+    fs::remove_dir_all(&cache).unwrap();
+    let third = run(&["--no-cache"]);
+    let third_out = String::from_utf8_lossy(&third.stdout);
+    assert!(third.status.success(), "no-cache run: {third_out}");
+    assert!(!third_out.contains("dependency cache"), "{third_out}");
+    assert!(!cache.exists(), "--no-cache must bypass cache writes: {third_out}");
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&target);
+}
+
+#[test]
+fn cli_warm_stop_removes_mock_pool_and_gc_preserves_live_entries() {
+    let home = unique_tmp("warm-stop-home");
+    let out = Command::new(burnbox_bin())
+        .args(["warm", "--count", "1", "--tier", "linux"])
+        .env("BURNBOX_HOME", &home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(burnbox_bin())
+        .args(["warm", "--stop"])
+        .env("BURNBOX_HOME", &home)
+        .env("BURNBOX_USE_MOCK", "1")
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("stopped warm sandbox"));
+    let warm = home.join("state").join("warm");
+    assert_eq!(fs::read_dir(&warm).unwrap().flatten().count(), 0);
+    let _ = fs::remove_dir_all(&home);
+}
