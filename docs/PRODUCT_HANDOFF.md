@@ -5,7 +5,7 @@
 >
 > **Repository:** `rijan-poudel/Burnbox`
 > **Current feature branch:** `arena/a7259338-burnbox`
-> **Product version in `Cargo.toml`:** `0.2.3`
+> **Product version in `Cargo.toml`:** `0.2.4`
 > **License:** MIT
 > **Historical PR range covered:** #1 through #23
 
@@ -203,7 +203,7 @@ A failed isolation invariant refuses to boot. A missing backend or missing requi
 - Localhost port forwarding uses a busy-port fallback and never intentionally binds `0.0.0.0` unless `--expose-lan` is explicitly requested.
 - `/proc/net/tcp` and `/proc/net/tcp6` parsing supports listener discovery; the streaming watcher emits open/close diffs.
 
-**Important caveat:** HTTPS `CONNECT` exposes the destination before the encapsulated method. A upstream 403 alone is not proof that Burnbox blocked a POST. Redteam check 6 fails closed when method enforcement cannot be verified.
+**Important caveat:** HTTPS `CONNECT` exposes the destination before the encapsulated method. An upstream 403 alone is not proof that Burnbox blocked a POST. Redteam check 6 fails closed when method enforcement cannot be verified.
 
 ### 3.5 Backend abstraction
 
@@ -626,7 +626,7 @@ curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/inst
 Pinned version and custom prefix:
 
 ```sh
-curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/install.sh | BURNBOX_VERSION=0.2.3 sh
+curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/install.sh | BURNBOX_VERSION=0.2.4 sh
 curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/install.sh | BURNBOX_PREFIX="$HOME/bin" sh
 ```
 
@@ -666,7 +666,7 @@ On macOS, use `shasum -a 256 -c -` instead of `sha256sum -c -`, and substitute t
 Homebrew formula refresh:
 
 ```sh
-sh scripts/update_formula.sh 0.2.3 --tap
+sh scripts/update_formula.sh 0.2.4 --tap
 ```
 
 The script can use the Releases API digest when download is blocked. Tap push requires a `gh` login or `GH_TOKEN` with write access to `rijan-poudel/homebrew-tap`; `HOMEBREW_TAP_TOKEN` can be used by the release workflow. The formula/tap must be public for ordinary Homebrew installation.
@@ -1151,7 +1151,7 @@ These are historical operations, not instructions to repeat the merges. PRs #22 
 ### What another agent should know without GitHub access
 
 - The product is a five-crate, std-only Rust workspace producing `burnbox`.
-- The current documented version is 0.2.3; PRs #22 and #23 are later merged feature/test commits on the feature branch.
+- The current documented version is 0.2.4; PRs #22 and #23 are later merged feature/test commits on the feature branch.
 - PRs #1–#23 are merged. Do not repeat their merges or the historical branch reset.
 - The main product flows are audit -> sanitize -> select backend -> warm/cold boot -> sync/exec -> optional network forwarding/export -> cleanup/review.
 - The most important safety rules are fail-closed audits, no host home mounts, secret/environment filtering, enforced network boundaries where claimed, protected base images, and honest cleanup failures.
