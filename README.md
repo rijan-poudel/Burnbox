@@ -42,6 +42,13 @@ burnbox run . --open
 burnbox run . --profile agent --exec "rm -rf /"
 ```
 
+Driving Burnbox from a coding agent (Claude Code, Codex, Cursor)? The same
+binary is an MCP server:
+
+```sh
+burnbox mcp
+```
+
 To inspect a repo without booting anything (the PASS/WARN/FAIL security receipt
 on the synthetic fixture in this checkout):
 
@@ -275,6 +282,106 @@ explicit command that may run Homebrew, `sudo` (Softnet's SUID bit) and
 
 ---
 
+## MCP server (Claude Code, Codex, Cursor)
+
+`burnbox mcp` is a Model Context Protocol server: JSON-RPC 2.0 over stdio,
+newline-delimited, zero external crates. It exposes seven tools to an agent:
+
+| Tool | What it does |
+| :--- | :--- |
+| `audit` | Pre-flight PASS/WARN/FAIL receipt + structured verdict; never boots |
+| `run` | Boot a sandbox, sync the sanitized target, run `exec` inside it, return exit code + output |
+| `diff` | Unified diff of what changed inside the sandbox |
+| `pull` | Copy reviewed changes back — **preview only by default** (`dry_run:false` applies, with a lossless backup) |
+| `ports` | Forwarded `http://localhost:…` URLs |
+| `ls` | List sandboxes (id, status, tier, pid, liveness, target) |
+| `burn` | Stop + delete a sandbox (base images are never touched) |
+
+What is still true in MCP mode:
+
+- **Phase 1 uses `tart exec`, not SSH.** Tier 2/3 talks to the guest through the
+  Tart CLI (`tart exec` for commands, `tart run` for the VM); there is no
+  sshd and no SSH key in the guest.
+- **No host directory is ever mounted.** There is no read-write mount to enable:
+  `--danger-mount-rw` is not an option, and MCP mode refuses the JSON argument
+  `danger_mount_rw` (and refuses the flag if it appears inside any string).
+- **No LAN exposure.** Port proxies bind `127.0.0.1` only; MCP mode never sets
+  `--expose-lan` and refuses the JSON argument `expose_lan`.
+- **Concurrency cap.** At most `--max-sandboxes` (default **2**) live sandboxes on
+  the host (running or kept, whether started by the server or by the CLI). `run`
+  is refused before booting when the cap is reached, and the refusal names the
+  ids to burn.
+- **Exec timeout.** `run` has a default **120 s** wall-clock timeout
+  (`--exec-timeout SECS`, ceiling 600 s). On timeout the server sends the child
+  `burnbox run` a SIGTERM, letting its own cleanup burn the sandbox; the call
+  returns `refused: burnbox run did not complete …` with a timeout error code.
+- **Clean burn on exit and on EOF.** Sandboxes the server created are burned when
+  the client closes stdin (EOF) and on SIGINT/SIGTERM. A burn that fails (e.g.
+  `tart delete` refused) is reported and makes the exit non-zero — the manifest
+  is kept so `burnbox gc` retries, and the server never claims "burned on exit"
+  for a VM that survived.
+- **`pull` never writes by default.** It previews (which files would change);
+  only `dry_run:false` applies, with the baseline conflict check + backup, so
+  `burnbox undo <run-id>` restores the host.
+
+### Claude Code
+
+Project-scoped `.mcp.json` (this repository ships one — copy it into your own
+project, or add the server with the CLI):
+
+```sh
+claude mcp add burnbox -- burnbox mcp
+```
+
+```json
+{
+  "mcpServers": {
+    "burnbox": {
+      "command": "burnbox",
+      "args": ["mcp"],
+      "env": { "NO_COLOR": "1" }
+    }
+  }
+}
+```
+
+### Codex
+
+`~/.codex/config.toml` (or `.codex/config.toml` in a trusted project) — note the
+TOML table name is `mcp_servers`, not `mcpServers`:
+
+```sh
+codex mcp add burnbox -- burnbox mcp
+```
+
+```toml
+[mcp_servers.burnbox]
+command = "burnbox"
+args = ["mcp"]
+```
+
+### Cursor
+
+`.cursor/mcp.json` in the project, or `~/.cursor/mcp.json` globally:
+
+```json
+{
+  "mcpServers": {
+    "burnbox": {
+      "command": "burnbox",
+      "args": ["mcp"],
+      "env": { "NO_COLOR": "1" }
+    }
+  }
+}
+```
+
+If `burnbox` is not on the agent's `PATH`, use the absolute path from
+`command -v burnbox` as `command`. Options (`burnbox mcp --max-sandboxes 2
+--exec-timeout 120`) go in `args`.
+
+---
+
 ## Why Burnbox
 
 Running `npm install` from a stranger's repo, opening a take-home test, double-clicking a random `.dmg`, or letting an AI agent run autonomous commands are all the same problem: **untrusted code on your machine.**
@@ -300,6 +407,7 @@ burnbox run [target]                    Auto-route tier, audit, boot, auto-local
   --profile web|api|android|macos|interview|agent
   --net allowlist|nat|none              Default: allowlist (LAN/loopback/metadata always blocked)
   --allow <domain>                      Allow additional read-only (GET/HEAD) domain
+                                        (bare host, `*.wildcard`, or a pasted URL)
   --allow-upload <domain>               Allow POST/PUT/PATCH/DELETE to a specific domain
   --gpu                                 Request virtio-gpu/Venus acceleration (Tier 2)
   --clipboard off|on                    Default: off
@@ -313,6 +421,16 @@ burnbox run [target]                    Auto-route tier, audit, boot, auto-local
                                         (e.g. --cmd "npm run dev"); stays up until Ctrl-C.
                                         Auto-detected from package.json when omitted.
   --env KEY=VAL                         Pass an explicit safe env var
+  --timings                             Print a millisecond breakdown: audit, clone/claim,
+                                        boot/ready, sync_in, first_exec, burn
+  --no-warm                             Skip the warm pool and cold-boot even if one is ready
+
+burnbox warm [--count 1] [--stop]       Keep up to N pre-booted, clean, zero-mount Linux clones
+                                        ready so `burnbox run` starts in well under a second.
+                                        --stop burns the whole pool.
+burnbox bench [--tier lite|linux] [--warm]
+                                        Measure real cold vs warm latency per phase, plus the
+                                        localhost proxy round-trip in ms
 
 burnbox setup [--tier linux|macos|all]  One-time host setup: brew install Tart + Softnet,
                                         set Softnet's SUID bit (sudo), clone the base image.
@@ -320,14 +438,67 @@ burnbox setup [--tier linux|macos|all]  One-time host setup: brew install Tart +
 burnbox init [--tier linux|macos|all]   One-time base image setup with disk-size confirmation
 burnbox audit [target]                  Pre-flight PASS/WARN/FAIL security receipt
 burnbox doctor                          Check hardware, Apple Silicon gen, backends, disk, perms
-burnbox ls                              List active/kept sandboxes, base images, disk usage
+burnbox ls [--json]                     List active/kept sandboxes, the warm pool, base images, disk usage
+                                        (--json emits one machine-readable object)
 burnbox ports [run-id]                  Live forwarded localhost URLs
 burnbox diff [run-id]                   Unified diff of changes made inside the sandbox
 burnbox pull [run-id] [subpath]         Copy reviewed changes back (with lossless backup)
 burnbox undo [run-id]                   Lossless rollback of the last `burnbox pull`
 burnbox burn [run-id | --all]           Stop & delete ephemeral clones (protects base images)
-burnbox gc                              Reap orphaned/crashed sandboxes
+burnbox gc [--burn-kept]                Reap crashed sandboxes, dead warm VMs, orphaned claims
+                                        (kept sandboxes survive; --burn-kept burns them too)
+burnbox mcp [--max-sandboxes N] [--exec-timeout SECS]
+                                        MCP server (JSON-RPC 2.0 over stdio) for coding agents:
+                                        audit, run, diff, pull, ports, ls, burn
 ```
+
+---
+
+## Speed: warm pool, streaming port watch, `--timings` and `bench`
+
+Burnbox is built to feel instant on an Apple Silicon Mac without weakening a
+single isolation guarantee — no host `$HOME` mount, no secrets in a pooled
+sandbox, and every sandbox still auto-burns on exit.
+
+```sh
+burnbox warm                          # pre-boot 1 clean, zero-mount Linux clone
+burnbox run . --timings               # claim it in ~0 ms, then print where the ms went
+burnbox bench --tier linux --warm     # measured cold vs warm latency, phase by phase
+```
+
+**Warm VM pool (`burnbox warm`).** One clean, offline-capable Linux clone
+(`burnbox-warm-<id>`) is kept booted and empty in the background. It has never
+seen your project, your `$HOME`, or a secret. `burnbox run` claims it with a
+single atomic rename (exactly one run can win), applies the same per-run
+sanitized tar stream and egress proxy as a cold boot, prints
+`[fast] claimed warm VM <id> in <ms>ms`, and auto-burns it on exit like any
+other sandbox. `--no-warm` forces a cold boot; `burnbox warm --stop` empties the
+pool; `burnbox ls` shows pool entries and `burnbox gc` reaps dead ones and
+orphaned claims.
+
+**Streaming port watch.** Instead of spawning a fresh `tart exec` for every
+poll, one persistent `tart exec` streams a `/proc/net/tcp{,6}` snapshot every
+250 ms and prints only open/close diffs. If the stream drops, it reconnects; if
+it cannot reconnect it falls back to the polling watcher automatically. (Tier 1
+reads the shared host `/proc` directly — no child process at all.) The localhost
+proxy uses a blocking accept with a self-connect wake, so an idle first request
+costs sub-millisecond latency instead of a poll tick.
+
+**`--timings`.** Prints exact milliseconds for `audit`, `clone/claim`,
+`boot/ready`, `sync_in`, `first_exec`, `burn`, `total`, and the path taken
+(`cold` or `warm <pool-id> (claimed in <ms>ms)`).
+
+**`burnbox bench [--tier lite|linux] [--warm]`** runs the same lifecycle and
+reports the measured milliseconds per phase for the cold path (and the warm path
+only when a pooled VM is actually claimed — an empty pool is reported as skipped,
+never faked), plus the median `localhost` proxy round-trip in ms. Numbers are
+whatever your host actually measured — nothing is hard-coded.
+
+**`burn`/`gc` are honest about failure.** If a sandbox VM cannot be deleted (tart
+missing, delete refused) the manifest is kept so the next `burnbox burn` /
+`burnbox gc` retries, instead of reporting success and leaking the VM.
+Deliberately kept sandboxes (`--keep`) survive a plain `burnbox gc`; use
+`burnbox burn <id>` or `burnbox gc --burn-kept` to remove them.
 
 ---
 
@@ -370,9 +541,11 @@ burnbox gc                              Reap orphaned/crashed sandboxes
 - **Proctoring apps.** Burnbox **never** ships anti-VM spoofing. HackerRank's browser-based Secure Mode and Proctor Mode do not block VMs; **HackerRank Desktop App Mode** (employer opt-in) explicitly prevents launching inside a VM. If a recruiter requires Desktop App Mode, ask for a browser test or use a clean dedicated machine. See [docs/PROCTORING.md](docs/PROCTORING.md).
 - **Nested virtualization on Apple Silicon.** `Virtualization.framework` supports nested hardware virtualization only for **Linux ARM64 guests on M4+** — never for macOS guests (`HV_UNSUPPORTED`). That is why Android/KVM workloads route to Tier 2 (`linux`), never Tier 3. See [docs/ANDROID.md](docs/ANDROID.md).
 - **GPU.** `--gpu` requests `virtio-gpu` + Venus/MoltenVK acceleration (Phase 2 embedded backend). With the Phase 1 Tart backend it is a request that must be verified against the base image; Burnbox says so in the receipt instead of pretending.
+- **Guest transport, Phase 1.** Tier 2/3 command execution is `tart exec` and the VM itself is `tart run` — no SSH server or SSH key is involved. A static `burnbox-init` over `virtio-vsock` is a Phase 2 item.
 - **Tier 1 is process-level.** `lite` shares the host kernel. It is a fast lane for a single script with `--net none`, not a substitute for a separate-kernel VM on untrusted binaries.
 - **Linux hosts, Phase 1.** Tier 1 (`bwrap --unshare-net`, offline) works today. Tier 2/3 via Tart is macOS-only in Phase 1; a native Linux KVM backend is Phase 2. Prebuilt binaries cover macOS Apple Silicon (arm64), Linux x86_64 and Linux arm64; Intel Macs and other Linux arches build from source (`sh install.sh --from-source`).
 - **Docker.** The container gives you the CLI, audit receipt, sanitizer, and `--dry-run` plan anywhere. Real VM boot (Tart) needs macOS on the host, so inside a Linux container the receipt correctly shows `[FAIL] Backend` and refuses to boot — or use the deterministic mock backend (`BURNBOX_USE_MOCK=1`) to explore the lifecycle.
+- **Warm pool honesty.** `burnbox warm` pools Linux clones only, and only on a host where Tart is ready. It holds no project files, mounts nothing from `$HOME`, and carries no secrets — a claim hands the empty clone to a run, which then applies the same sanitized tar + egress proxy as a cold boot and burns it on exit. `burnbox bench` reports whatever your host actually measured; on a host where a tier is not ready (for example a Linux container without `bwrap`) it prints the exact missing prerequisite instead of inventing numbers.
 - **Disk reality.** The default Linux base is a real Ubuntu cloud image — roughly 3 GB compressed to download, ~5 GB on disk once cloned. It is pulled **only** by `burnbox init`, never by `burnbox run`. The ~20 GB macOS desktop base is downloaded **only** when you run `burnbox init --tier macos`.
 
 ---

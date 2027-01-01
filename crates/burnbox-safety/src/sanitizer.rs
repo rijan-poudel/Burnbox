@@ -160,6 +160,17 @@ struct Walker<'a> {
 
 impl<'a> Walker<'a> {
     fn new(root: &'a Path, opts: SanitizeOptions) -> Result<Self, String> {
+        // Fail closed if the target itself is a symlink (e.g. a planted
+        // `/project -> /Users/me`): canonicalize() would follow it and copy an
+        // unrelated tree. A real target path is a real directory.
+        if let Ok(m) = fs::symlink_metadata(root) {
+            if m.file_type().is_symlink() {
+                return Err(format!(
+                    "target {} is a symlink; refusing to follow it (pass the real directory)",
+                    root.display()
+                ));
+            }
+        }
         let root_canon = fs::canonicalize(root)
             .map_err(|e| format!("canonicalize {}: {e}", root.display()))?;
         if !root_canon.is_dir() {
@@ -207,6 +218,12 @@ impl<'a> Walker<'a> {
                 rel_dir.join(&name_str)
             };
             let path = entry.path();
+            // IMPORTANT: `symlink_metadata`, not `DirEntry::file_type()` /
+            // `metadata()`. `read_dir` + `path.is_dir()` follows symlinks, so a
+            // symlinked directory would be read THROUGH and its contents copied
+            // out of the tree (e.g. a `node_modules` symlink → host cache).
+            // With symlink_metadata a symlinked dir is a symlink: it becomes a
+            // safe tar symlink (or is skipped), and is never traversed.
             let meta = match fs::symlink_metadata(&path) {
                 Ok(m) => m,
                 Err(e) => {
@@ -250,7 +267,9 @@ impl<'a> Walker<'a> {
                     data = scrubbed.into_bytes();
                 }
             }
-            let mode = (meta.permissions().mode() & 0o7777) as u32;
+            // Strip the special bits: a setuid/setgid bit on a host file has no
+            // meaning inside the sandbox and must never be carried across.
+            let mode = meta.permissions().mode() & 0o777;
             self.add(&TarEntry {
                 path: rel_str(&rel),
                 kind: TarKind::File,
@@ -478,5 +497,65 @@ mod tests {
         assert!(!out.join(".env.local").exists());
         assert!(!out.join("escape").exists());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_directory_is_never_followed() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("burnbox-symdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(repo.join("keep.txt"), "in-repo").unwrap();
+        fs::write(outside.join("host-secret.txt"), "TOP SECRET").unwrap();
+        // A symlinked directory inside the repo that points OUT of it.
+        symlink(&outside, repo.join("linked-cache")).unwrap();
+
+        let (tar, report) = sanitize_to_tar(&repo, SanitizeOptions::default()).unwrap();
+        let text = String::from_utf8_lossy(&tar);
+        assert!(
+            !text.contains("host-secret.txt") && !text.contains("TOP SECRET"),
+            "content behind a symlinked directory must never be read: {text}"
+        );
+        // The link itself is either kept as a safe (escaping => skipped) entry
+        // or dropped, but never traversed.
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|s| s.path.contains("linked-cache")) || !text.contains("linked-cache"),
+            "linked-cache should be skipped or emitted as a link, never a dir: {:?}",
+            report.skipped
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn target_that_is_a_symlink_is_refused_and_setuid_bits_are_stripped() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let base = std::env::temp_dir().join(format!("burnbox-suid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real = base.join("real");
+        fs::create_dir_all(&real).unwrap();
+        fs::write(real.join("tool.sh"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(real.join("tool.sh"), fs::Permissions::from_mode(0o4755)).unwrap();
+
+        // A symlinked target is refused outright (fail closed).
+        let link = base.join("link");
+        symlink(&real, &link).unwrap();
+        let err = sanitize_to_tar(&link, SanitizeOptions::default()).unwrap_err();
+        assert!(err.contains("symlink"), "expected symlink refusal: {err}");
+
+        // The real target sanitizes, but never carries the setuid bit.
+        let (tar, _report) = sanitize_to_tar(&real, SanitizeOptions::default()).unwrap();
+        let entries = read_tar(&tar).unwrap();
+        let tool = entries.iter().find(|e| e.path == "tool.sh").unwrap();
+        assert_eq!(tool.mode & 0o7000, 0, "setuid/setgid/sticky leaked: {:o}", tool.mode);
+        assert_eq!(tool.mode & 0o111, 0o111, "exec bits kept: {:o}", tool.mode);
+        let _ = fs::remove_dir_all(&base);
     }
 }

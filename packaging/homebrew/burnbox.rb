@@ -1,7 +1,7 @@
 class Burnbox < Formula
   desc "Zero-trust ephemeral sandboxes for untrusted repos and AI agents"
   homepage "https://github.com/rijan-poudel/Burnbox"
-  version "0.1.0"
+  version "0.2.0"
   license "MIT"
 
   # The url/sha256 sit at the top level (not inside on_macos) so that

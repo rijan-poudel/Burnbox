@@ -4,8 +4,9 @@
 use crate::cli::{AuditArgs, RunArgs};
 use crate::state;
 use crate::ui;
+use crate::warm;
 use crate::workdirs;
-use burnbox_backend::traits::HypervisorBackend;
+use burnbox_backend::traits::{GuestTransport, HypervisorBackend, InstanceHandle};
 use burnbox_backend::{backend_for, MockBackend};
 use burnbox_core::types::{
     AuditReport, NetMode, Profile, RunManifest, RunStatus, SandboxSpec, Tier,
@@ -14,10 +15,11 @@ use burnbox_core::util::{now_iso8601, parse_size};
 use burnbox_core::{build_spec, resolve_route, Config};
 use burnbox_net::egress::ProxyHandle;
 use burnbox_net::portmap::{ForwardResult, PortBridge, PortMap};
-use burnbox_net::portwatch::PortWatcher;
+use burnbox_net::portwatch::{PortWatcher, StreamingPortWatcher};
 use burnbox_safety::audit::evaluate;
 use burnbox_safety::env::filter_env;
 use burnbox_safety::sanitizer::{sanitize_to_tar, SanitizeOptions};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -74,6 +76,16 @@ mod sig {
 
 fn install_signal_handlers() {
     sig::install();
+    sig::restore_sigpipe_default();
+}
+
+/// Restores the default SIGPIPE disposition for this process.
+///
+/// Rust's runtime ignores SIGPIPE, which turns `burnbox ls | head` (or any
+/// command piped into a short-lived reader) into a "failed printing to stdout:
+/// Broken pipe" panic. Every subcommand should die quietly like a normal Unix
+/// tool when its reader goes away; `main` calls this once at startup.
+pub fn restore_sigpipe_default() {
     sig::restore_sigpipe_default();
 }
 
@@ -215,8 +227,12 @@ fn build_plan(
         host_bind,
     );
     // Validate volume/CPU envelopes early (fail closed, before any boot).
-    parse_size(&spec.max_mem)?;
-    parse_size(&spec.max_disk)?;
+    if parse_size(&spec.max_mem)? == 0 {
+        return Err("--max-mem must be greater than 0 (e.g. 4G)".into());
+    }
+    if parse_size(&spec.max_disk)? == 0 {
+        return Err("--max-disk must be greater than 0 (e.g. 20G)".into());
+    }
     if spec.max_cpus == 0 {
         return Err("--max-cpus must be at least 1".into());
     }
@@ -252,65 +268,58 @@ fn build_plan(
     })
 }
 
-/// Prints the plan, tolerating a closed stdout pipe (`burnbox audit ... | head`).
-fn print_plan_safe(plan: &Plan) -> bool {
-    use std::io::{self, Write as IoWrite};
-    let mut buf: Vec<u8> = Vec::new();
-    {
-        // Mirror print_plan into a buffer by capturing via a helper closure.
-        struct Cap<'a>(&'a mut Vec<u8>);
-        impl<'a> IoWrite for Cap<'a> {
-            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-                self.0.extend_from_slice(data);
-                Ok(data.len())
-            }
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-        // Run the same rendering logic against the buffer.
-        let spec = &plan.spec;
-        let mut w = Cap(&mut buf);
-        let _ = writeln!(w, "burnbox run — {}", spec.target.display());
-        let _ = writeln!(
-            w,
-            "  route: tier={} ({}) profile={} net={} target is {}",
-            spec.tier,
-            spec.tier.description(),
-            spec.profile,
-            spec.net_mode,
-            if spec.target.is_dir() { "a directory" } else { "a file" }
-        );
-        if !plan.decision_signals.is_empty() {
-            let _ = writeln!(w, "  signals: {}", plan.decision_signals.join("; "));
-        }
-        let _ = writeln!(
-            w,
-            "  envelope: {} vCPU / {} RAM / {} disk / host bind {}",
-            spec.max_cpus, spec.max_mem, spec.max_disk, spec.host_bind
-        );
-        let _ = writeln!(w, "  backend: backend={}", plan.backend_id);
-        let _ = writeln!(
-            w,
-            "  sync: {} files, {} bytes in sanitized tar",
-            plan.sanitize.included.len(),
-            plan.tar.len()
-        );
-        let _ = writeln!(w);
-        let _ = writeln!(w, "{}", ui::render_audit(&plan.audit));
-        let _ = writeln!(w, "{}", ui::bold("Skipped secrets"));
-        let _ = write!(w, "{}", ui::render_skipped_secrets(&plan.sanitize));
-        if !plan.prereq_hints.is_empty() {
-            let _ = writeln!(w);
-            let _ = writeln!(w, "{}", ui::bold("Backend fix"));
-            for h in &plan.prereq_hints {
-                let _ = writeln!(w, "  {} {}", ui::dim("fix:"), h);
-            }
+/// Renders the run plan + audit receipt to a String (shared by the terminal
+/// printer and the MCP server, which returns it as the `audit` tool's text).
+fn render_plan(plan: &Plan) -> String {
+    use std::fmt::Write as FmtWrite;
+    let spec = &plan.spec;
+    let mut buf = String::new();
+    let _ = writeln!(buf, "burnbox run — {}", spec.target.display());
+    let _ = writeln!(
+        buf,
+        "  route: tier={} ({}) profile={} net={} target is {}",
+        spec.tier,
+        spec.tier.description(),
+        spec.profile,
+        spec.net_mode,
+        if spec.target.is_dir() { "a directory" } else { "a file" }
+    );
+    if !plan.decision_signals.is_empty() {
+        let _ = writeln!(buf, "  signals: {}", plan.decision_signals.join("; "));
+    }
+    let _ = writeln!(
+        buf,
+        "  envelope: {} vCPU / {} RAM / {} disk / host bind {}",
+        spec.max_cpus, spec.max_mem, spec.max_disk, spec.host_bind
+    );
+    let _ = writeln!(buf, "  backend: backend={}", plan.backend_id);
+    let _ = writeln!(
+        buf,
+        "  sync: {} files, {} bytes in sanitized tar",
+        plan.sanitize.included.len(),
+        plan.tar.len()
+    );
+    let _ = writeln!(buf);
+    let _ = writeln!(buf, "{}", ui::render_audit(&plan.audit));
+    let _ = writeln!(buf, "{}", ui::bold("Skipped secrets"));
+    let _ = write!(buf, "{}", ui::render_skipped_secrets(&plan.sanitize));
+    if !plan.prereq_hints.is_empty() {
+        let _ = writeln!(buf);
+        let _ = writeln!(buf, "{}", ui::bold("Backend fix"));
+        for h in &plan.prereq_hints {
+            let _ = writeln!(buf, "  {} {}", ui::dim("fix:"), h);
         }
     }
+    buf
+}
+
+/// Prints the plan, tolerating a closed stdout pipe (`burnbox audit ... | head`).
+fn print_plan_safe(plan: &Plan) -> bool {
+    use std::io::Write as IoWrite;
+    let buf = render_plan(plan);
     let stdout = std::io::stdout();
     let mut lock = stdout.lock();
-    lock.write_all(&buf).is_ok() && lock.flush().is_ok()
+    lock.write_all(buf.as_bytes()).is_ok() && lock.flush().is_ok()
 }
 
 fn fail_closed(plan: &Plan) -> Option<i32> {
@@ -329,6 +338,20 @@ fn fail_closed(plan: &Plan) -> Option<i32> {
         eprintln!("    - {f}");
     }
     Some(1)
+}
+
+/// One-line description of how listening ports are watched, per backend.
+/// Tier 2/3 streams frames from ONE persistent `tart exec` (250 ms cadence);
+/// Tier 1 polls the shared host `/proc` directly (no child process at all).
+fn watch_mode_label(backend_id: &str, poll_interval_ms: u64) -> String {
+    if backend_id == "tart" {
+        format!(
+            "one persistent `tart exec` stream, a /proc/net/tcp snapshot every {}ms",
+            burnbox_net::portwatch::STREAM_INTERVAL_MS
+        )
+    } else {
+        format!("poll every {poll_interval_ms}ms")
+    }
 }
 
 fn now_ms_epoch() -> u128 {
@@ -352,16 +375,37 @@ fn check_cpu() -> i32 {
     }
 }
 
+/// Exit code + printed error of `burnbox audit`, before the receipt.
 pub fn cmd_audit(args: &AuditArgs) -> i32 {
-    let target = match resolve_target(args.target.as_deref()) {
-        Ok(t) => t,
+    match audit_capture(args) {
+        Ok(outcome) => {
+            print!("{}", outcome.text);
+            if outcome.report.passed {
+                0
+            } else {
+                1
+            }
+        }
         Err(e) => {
             ui::err_line(&e);
-            return 2;
+            2
         }
-    };
+    }
+}
+
+/// Captured result of an audit: the rendered receipt text plus the structured
+/// report (used by the MCP server so it can return both).
+pub struct AuditOutcome {
+    pub text: String,
+    pub report: AuditReport,
+}
+
+/// Builds the plan and renders the audit receipt without printing it.
+/// `Err` carries a bad-invocation message (missing target, invalid envelope).
+pub fn audit_capture(args: &AuditArgs) -> Result<AuditOutcome, String> {
+    let target = resolve_target(args.target.as_deref())?;
     let id = format!("bb-audit-{}", std::process::id());
-    let plan = match build_plan(
+    let plan = build_plan(
         &id,
         &target,
         args.tier,
@@ -384,20 +428,99 @@ pub fn cmd_audit(args: &AuditArgs) -> i32 {
         &[],
         None,
         None,
-    ) {
-        Ok(p) => p,
-        Err(e) => {
-            ui::err_line(&e);
-            return 2;
-        }
-    };
-    if !print_plan_safe(&plan) {
-        return 0;
+    )?;
+    Ok(AuditOutcome {
+        text: render_plan(&plan),
+        report: plan.audit.clone(),
+    })
+}
+
+/// Per-phase wall-clock breakdown of one `burnbox run` (`--timings`).
+///
+/// Every field is a real `Instant::elapsed()` measurement; nothing is
+/// estimated. `claim_ms` is "clone/claim": the warm-pool claim when one
+/// succeeded, otherwise the `create_instance` (Tart clone) phase.
+#[derive(Debug, Clone, Default)]
+pub struct Timings {
+    pub audit_ms: u128,
+    pub claim_ms: u128,
+    pub boot_ms: u128,
+    pub sync_ms: u128,
+    pub first_exec_ms: u128,
+    pub burn_ms: u128,
+    /// Pool id of the claimed warm VM, when the fast path was taken.
+    pub warm_pool_id: Option<String>,
+    /// How long the warm claim itself took (subset of `claim_ms`).
+    pub warm_claim_ms: u128,
+}
+
+impl Timings {
+    pub fn total_ms(&self) -> u128 {
+        self.audit_ms
+            + self.claim_ms
+            + self.boot_ms
+            + self.sync_ms
+            + self.first_exec_ms
+            + self.burn_ms
     }
-    if plan.audit.passed {
-        0
-    } else {
-        1
+}
+
+/// Renders the `--timings` block. Stable, greppable labels:
+/// `audit`, `clone/claim`, `boot/ready`, `sync_in`, `first_exec`, `burn`, `total`.
+pub fn render_timings(t: &Timings) -> String {
+    use std::fmt::Write as FmtWrite;
+    let mut out = String::new();
+    let _ = writeln!(out, "timings (ms):");
+    for (label, ms) in [
+        ("audit", t.audit_ms),
+        ("clone/claim", t.claim_ms),
+        ("boot/ready", t.boot_ms),
+        ("sync_in", t.sync_ms),
+        ("first_exec", t.first_exec_ms),
+        ("burn", t.burn_ms),
+        ("total", t.total_ms()),
+    ] {
+        let _ = writeln!(out, "  {label:<12} {ms}");
+    }
+    match &t.warm_pool_id {
+        Some(id) => {
+            let _ = writeln!(
+                out,
+                "  {:<12} warm {} (claimed in {}ms)",
+                "path", id, t.warm_claim_ms
+            );
+        }
+        None => {
+            let _ = writeln!(out, "  {:<12} cold", "path");
+        }
+    }
+    out
+}
+
+/// Watcher handle the cleanup guard owns: either the polling watcher or the
+/// streaming one (with its polling fallback slot, filled if the stream dies
+/// for good).
+enum PortWatch {
+    Poll(PortWatcher),
+    Stream {
+        stream: Option<StreamingPortWatcher>,
+        fallback: Arc<Mutex<Option<PortWatcher>>>,
+    },
+}
+
+impl PortWatch {
+    fn stop(self) {
+        match self {
+            PortWatch::Poll(w) => w.stop(),
+            PortWatch::Stream { stream, fallback } => {
+                if let Some(s) = stream {
+                    s.stop();
+                }
+                if let Some(p) = fallback.lock().unwrap().take() {
+                    p.stop();
+                }
+            }
+        }
     }
 }
 
@@ -409,7 +532,7 @@ struct CleanupGuard {
     /// Extra egress-proxy listeners (e.g. the Tart VM gateway binding).
     extra_proxies: Vec<ProxyHandle>,
     portmap: Arc<PortMap>,
-    watcher: Option<PortWatcher>,
+    watcher: Option<PortWatch>,
     keep: bool,
     manifest: Option<RunManifest>,
     workdir: PathBuf,
@@ -417,11 +540,16 @@ struct CleanupGuard {
 }
 
 impl CleanupGuard {
-    fn run_cleanup(&mut self, reason: &str) {
+    /// Runs the cleanup and reports it. Returns the milliseconds the actual
+    /// work took (stopping services + stopping/destroying the sandbox +
+    /// removing state), excluding the human-facing report line so `--timings`
+    /// measures work rather than terminal I/O.
+    fn run_cleanup(&mut self, reason: &str) -> u128 {
         if self.cleanup_ran {
-            return;
+            return 0;
         }
         self.cleanup_ran = true;
+        let started = Instant::now();
         if let Some(w) = self.watcher.take() {
             w.stop();
         }
@@ -434,36 +562,58 @@ impl CleanupGuard {
         }
         // Always stop the VM; only destroy when not kept.
         let _ = self.backend.stop(&self.handle);
-        if self.keep {
+        let report_line = if self.keep {
             if let Some(m) = &self.manifest {
                 let mut kept = m.clone();
                 kept.status = RunStatus::Kept;
                 kept.forwarded_ports = self.portmap.forwarded_ports();
                 let _ = state::save_manifest(&kept);
             }
-            ui::ok_line(&format!(
+            format!(
                 "sandbox kept ({reason}). resume with: burnbox ports {id}  |  burn: burnbox burn {id}",
                 id = self.handle.id
-            ));
+            )
         } else {
-            let _ = self.backend.destroy(&self.handle);
-            if let Some(m) = &self.manifest {
-                let mut burned = m.clone();
-                burned.status = RunStatus::Burned;
-                let _ = state::save_manifest(&burned);
-                let path = state::manifest_path(&burned.id).ok();
-                if let Some(p) = path {
-                    let _ = std::fs::remove_file(p);
+            // If the sandbox cannot be destroyed (tart missing, delete refused,
+            // I/O error) the manifest MUST survive: it is the only record of
+            // which VM to delete, and `burnbox gc` / `burnbox burn` will retry.
+            match self.backend.destroy(&self.handle) {
+                Ok(()) => {
+                    if let Some(m) = &self.manifest {
+                        let mut burned = m.clone();
+                        burned.status = RunStatus::Burned;
+                        let _ = state::save_manifest(&burned);
+                        let path = state::manifest_path(&burned.id).ok();
+                        if let Some(p) = path {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                    let runs_root = state::state_dir().ok();
+                    if let Some(root) = runs_root {
+                        if self.workdir.starts_with(&root) && self.workdir != root {
+                            let _ = burnbox_safety::safefs::remove_under(&root, &self.workdir);
+                        }
+                    }
+                    format!("burned sandbox {} ({reason})", self.handle.id)
+                }
+                Err(e) => {
+                    // Keep the manifest; mark it so `gc` knows it is an orphan.
+                    if let Some(m) = &self.manifest {
+                        let mut orphaned = m.clone();
+                        orphaned.status = RunStatus::Running;
+                        let _ = state::save_manifest(&orphaned);
+                    }
+                    ui::warn_line(&format!(
+                        "could not destroy sandbox {} ({e}); its manifest is kept so `burnbox gc` retries",
+                        self.handle.id
+                    ));
+                    format!("burn FAILED for {} ({reason})", self.handle.id)
                 }
             }
-            let runs_root = state::state_dir().ok();
-            if let Some(root) = runs_root {
-                if self.workdir.starts_with(&root) && self.workdir != root {
-                    let _ = burnbox_safety::safefs::remove_under(&root, &self.workdir);
-                }
-            }
-            ui::ok_line(&format!("burned sandbox {} ({reason})", self.handle.id));
-        }
+        };
+        let ms = started.elapsed().as_millis();
+        ui::ok_line(&report_line);
+        ms
     }
 }
 
@@ -554,6 +704,7 @@ impl PortBridge for BridgeAdapter {
 }
 
 pub fn cmd_run(args: &RunArgs) -> i32 {
+    let run_started = Instant::now();
     // Install signal handlers as the very first thing: a SIGINT arriving while
     // the sandbox is being created or the manifest written must run the
     // CleanupGuard instead of killing the process with the default disposition
@@ -605,6 +756,12 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
             return 2;
         }
     };
+    // `audit` covers everything before the plan is printed: routing, target
+    // resolution, sanitize + tar, backend prereqs, and the receipt itself.
+    let mut timings = Timings {
+        audit_ms: run_started.elapsed().as_millis(),
+        ..Default::default()
+    };
     if !print_plan_safe(&plan) {
         return 0;
     }
@@ -627,15 +784,16 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         } else {
             match &plan.run_cmd {
                 Some(cmd) => println!(
-                    "  4. launch + watch   → {} ({}); poll listening ports every {}ms; auto-forward to {}",
+                    "  4. launch + watch   → {} ({}); watch listening ports ({}); auto-forward to {}",
                     cmd,
                     if plan.run_cmd_detected { "auto-detected" } else { "--cmd" },
-                    plan.spec.poll_interval_ms,
+                    watch_mode_label(plan.backend_id, plan.spec.poll_interval_ms),
                     plan.spec.host_bind
                 ),
                 None => println!(
-                    "  4. watch ports      → poll listening ports every {}ms; auto-forward to {} (no run command detected — pass --cmd)",
-                    plan.spec.poll_interval_ms, plan.spec.host_bind
+                    "  4. watch ports      → watch listening ports ({}); auto-forward to {} (no run command detected — pass --cmd)",
+                    watch_mode_label(plan.backend_id, plan.spec.poll_interval_ms),
+                    plan.spec.host_bind
                 ),
             }
         }
@@ -696,18 +854,72 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         }
     }
 
-    // create + start
-    ui::step("create_instance");
-    let handle = match backend.create_instance(&spec, &config) {
-        Ok(h) => h,
-        Err(e) => {
-            ui::err_line(&format!("create_instance: {e}"));
-            if let Some(p) = proxy.take() {
-                p.stop();
+    // ---- claim / create ----
+    //
+    // Fast path: a pre-booted warm sandbox (burnbox warm) for this tier and
+    // net posture. Claiming is a filesystem CAS, so exactly one run can win.
+    // The claimed VM keeps its pool name (`burnbox-warm-<hex>`); the run
+    // manifest records it (`vm_name`) so burn/stop/destroy target the right
+    // VM. If the claim fails for any reason we fall through to a cold boot.
+    let mut warm_pool_id: Option<String> = None;
+    let mut warm_vm_name: Option<String> = None;
+    let claim_started = Instant::now();
+    let mut handle: Option<InstanceHandle> = None;
+    if !args.no_warm {
+        if let Some(claimed) = warm::try_claim(
+            &spec.id,
+            spec.tier,
+            spec.net_mode,
+            backend.id(),
+        ) {
+            let vm = format!("burnbox-{}", claimed.pool_id);
+            warm_pool_id = Some(claimed.pool_id.clone());
+            warm_vm_name = Some(vm.clone());
+            timings.warm_claim_ms = claimed.claim_ms;
+            timings.warm_pool_id = Some(claimed.pool_id.clone());
+            let mut meta = BTreeMap::new();
+            meta.insert("workspace".into(), "/workspace".into());
+            meta.insert("warm_pool_id".into(), claimed.pool_id.clone());
+            handle = Some(InstanceHandle {
+                id: spec.id.clone(),
+                // The handle names the live backend: "tart" for a real VM, "mock"
+                // for the deterministic in-process backend used by tests.
+                backend: backend.id().into(),
+                workdir: spec.workdir.clone(),
+                vm_name: Some(vm),
+                pid: None,
+                guest_ip: claimed.guest_ip.parse().ok(),
+                meta,
+            });
+            println!(
+                "{} claimed warm VM {} in {}ms",
+                ui::cyan("[fast]"),
+                claimed.pool_id,
+                claimed.claim_ms
+            );
+        }
+    }
+    let handle = match handle {
+        Some(h) => h,
+        None => {
+            if warm_pool_id.is_some() {
+                // Unreachable today, kept for clarity.
+                warm_pool_id = None;
             }
-            return 1;
+            ui::step("create_instance");
+            match backend.create_instance(&spec, &config) {
+                Ok(h) => h,
+                Err(e) => {
+                    ui::err_line(&format!("create_instance: {e}"));
+                    if let Some(p) = proxy.take() {
+                        p.stop();
+                    }
+                    return 1;
+                }
+            }
         }
     };
+    timings.claim_ms = claim_started.elapsed().as_millis();
     // Baseline hashes & manifest (PID-locked).
     let baseline = workdirs::baseline_map(&target).unwrap_or_default();
     let _ = workdirs::save_baseline(&spec.workdir, &baseline);
@@ -726,17 +938,68 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         host_bind: spec.host_bind,
         forwarded_ports: vec![],
         egress_token: spec.egress_token.clone(),
-        parent: None,
+        parent: warm_pool_id.clone(),
+        vm_name: warm_vm_name.clone(),
     };
     if let Err(e) = state::save_manifest(&manifest) {
         ui::err_line(&format!("write manifest: {e}"));
         let _ = backend.destroy(&handle);
+        if let Some(pool_id) = &warm_pool_id {
+            // The claim never became a run: burn the claimed VM so nothing leaks.
+            // If the delete fails too, the marker stays for `burnbox gc`.
+            if let Err(e) = warm::abandon_claim(&warm::Claimed {
+                pool_id: pool_id.clone(),
+                guest_ip: String::new(),
+                claim_ms: 0,
+                backend: backend.id().to_string(),
+            }) {
+                ui::warn_line(&format!(
+                    "abandoned claim {pool_id}: {e} (kept for `burnbox gc`)"
+                ));
+            }
+        }
         if let Some(p) = proxy.take() {
             p.stop();
         }
         return 1;
     }
+    if let Some(pool_id) = &warm_pool_id {
+        // The claim is now durable in the run manifest: drop the CAS marker.
+        warm::finish_claim(pool_id);
+    }
 
+    if warm_pool_id.is_some() {
+        // Register the claimed VM with the backend so sync_in/exec/stop/destroy
+        // route to it (no-op for Tart; registers the instance for the mock).
+        if let Err(e) = backend.adopt_warm(&handle) {
+            ui::err_line(&format!("claim warm VM: {e}"));
+            // Honest cleanup: if the claimed VM is destroyed, the run never
+            // really existed — drop its manifest and workdir. If the destroy
+            // fails, KEEP the manifest so `burnbox gc` can delete the VM.
+            match backend.destroy(&handle) {
+                Ok(()) => {
+                    if let Ok(path) = state::manifest_path(&manifest.id) {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    if let Ok(root) = state::state_dir() {
+                        if manifest.workdir.starts_with(&root) && manifest.workdir != root {
+                            let _ = burnbox_safety::safefs::remove_under(&root, &manifest.workdir);
+                        }
+                    }
+                }
+                Err(destroy_err) => {
+                    ui::warn_line(&format!(
+                        "could not destroy claimed VM {} ({destroy_err}); manifest kept so `burnbox gc` retries",
+                        manifest.id
+                    ));
+                }
+            }
+            if let Some(p) = proxy.take() {
+                p.stop();
+            }
+            return 1;
+        }
+    }
     let armed = Arc::new(AtomicBool::new(true));
     let portmap = Arc::new(PortMap::new(spec.host_bind));
     let mut guard = CleanupGuard {
@@ -763,15 +1026,30 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         return 130;
     }
 
-    ui::step("start");
-    let _transport = match backend.start(&handle, &spec) {
-        Ok(t) => t,
-        Err(e) => {
+    // A claimed warm VM is already booted (the pool builder's `tart run` owns
+    // it) and its guest agent answered the readiness probe during the claim.
+    // `start` still runs for the claimed path, but it ATTACHES rather than
+    // booting: the mock backend registers the instance, and TartBackend waits
+    // on the live VM's recorded IP + guest agent (never a second `tart run`).
+    let boot_started = Instant::now();
+    if warm_pool_id.is_some() {
+        if let Err(e) = backend.start(&handle, &spec) {
             ui::err_line(&format!("start: {e}"));
             guard.run_cleanup("start failed");
             return 1;
         }
-    };
+    } else {
+        ui::step("start");
+        let _transport: GuestTransport = match backend.start(&handle, &spec) {
+            Ok(t) => t,
+            Err(e) => {
+                ui::err_line(&format!("start: {e}"));
+                guard.run_cleanup("start failed");
+                return 1;
+            }
+        };
+    }
+    timings.boot_ms = boot_started.elapsed().as_millis();
     // The guest cannot dial the host's 127.0.0.1, so a VM gets a second
     // capability-proxy listener on its vmnet gateway IP — the only non-global
     // address Softnet allows (and a token is still required for any request).
@@ -821,12 +1099,14 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         return 130;
     }
 
+    let sync_started = Instant::now();
     ui::step("sync_in");
     if let Err(e) = backend.sync_in(&handle, &plan.tar) {
         ui::err_line(&format!("sync_in: {e}"));
         guard.run_cleanup("sync failed");
         return 1;
     }
+    timings.sync_ms = sync_started.elapsed().as_millis();
     // Stage the sanitized mirror for local diffing on non-VM tiers.
     if handle.backend != "tart" {
         let mirror = workdirs::mirror_dir(&spec.workdir);
@@ -841,7 +1121,9 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
     // ---- --exec path ----
     if let Some(cmd) = &spec.exec_cmd {
         let cwd = "/workspace";
+        let exec_started = Instant::now();
         let out = backend.exec(&handle, cmd, &exec_env, cwd);
+        timings.first_exec_ms = exec_started.elapsed().as_millis();
         match out {
             Ok(res) => {
                 use std::io::Write;
@@ -850,7 +1132,10 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
                 if handle.backend == "tart" {
                     export_tart_snapshot(&backend, &handle, &spec.workdir);
                 }
-                guard.run_cleanup("exec finished");
+                timings.burn_ms = guard.run_cleanup("exec finished");
+                if args.timings {
+                    print!("{}", render_timings(&timings));
+                }
                 return res.exit_code;
             }
             Err(e) => {
@@ -921,25 +1206,106 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
                 }
             }
         };
-        let watcher = if handle.backend == "tart" {
-            // Poll the guest's /proc over `tart exec`; a bit gentler than /proc.
-            let poll = spec.poll_interval_ms.max(500);
-            let backend_for_probe = Arc::clone(&backend);
-            let handle_for_probe = handle.clone();
-            PortWatcher::spawn_with(
-                poll,
-                move || {
-                    backend_for_probe
-                        .listening_ports(&handle_for_probe)
-                        .unwrap_or_default()
-                },
-                on_change,
-            )
+        let watcher: PortWatch = if handle.backend == "tart" {
+            // Streaming fast path: ONE persistent `tart exec` prints a framed
+            // /proc/net/tcp{,6} snapshot every 250ms; we diff frames instead of
+            // spawning a `tart exec` per poll. If the stream cannot start at
+            // all (old Tart / no agent / guest reboot loops), fall back to the
+            // polling watcher — no forwarded port is ever lost.
+            let script = burnbox_net::portwatch::stream_ports_script(
+                burnbox_net::portwatch::STREAM_INTERVAL_MS,
+            );
+            let first = backend.exec_stream(&handle, &script);
+            match first {
+                Ok(stream) => {
+                    let backend_for_open = Arc::clone(&backend);
+                    let handle_for_open = handle.clone();
+                    let script_for_open = script.clone();
+                    let fallback: Arc<Mutex<Option<PortWatcher>>> = Arc::new(Mutex::new(None));
+                    let fallback_cb = Arc::clone(&fallback);
+                    let poll = spec.poll_interval_ms.max(500);
+                    let backend_for_poll = Arc::clone(&backend);
+                    let handle_for_poll = handle.clone();
+                    let ignore_for_fallback = ignore.clone();
+                    // `on_change` is FnMut + Send + 'static; it only ever runs
+                    // on the watcher thread. Both the stream and the fallback
+                    // thread need it, so share it behind a mutex.
+                    let on_change = Arc::new(Mutex::new(on_change));
+                    let cb_stream = Arc::clone(&on_change);
+                    let cb_fallback = Arc::clone(&on_change);
+                    let stream_watcher = StreamingPortWatcher::spawn(
+                        Some(stream),
+                        move || {
+                            backend_for_open
+                                .exec_stream(&handle_for_open, &script_for_open)
+                                .map_err(|e| format!("tart port stream: {e}"))
+                        },
+                        ignore.clone(),
+                        3,
+                        move |ports| (cb_stream.lock().unwrap())(ports),
+                        |why| {
+                            // Transient drop: the watcher reconnects on its own.
+                            if !why.contains("reconnecting") {
+                                ui::warn_line(&format!("port stream: {why}"));
+                            }
+                        },
+                        move || {
+                            // Gave up: fall back to polling so ports still show up.
+                            let backend_probe = Arc::clone(&backend_for_poll);
+                            let handle_probe = handle_for_poll.clone();
+                            let cb = Arc::clone(&cb_fallback);
+                            let poll_watcher = PortWatcher::spawn_with(
+                                poll,
+                                move || {
+                                    backend_probe
+                                        .listening_ports(&handle_probe)
+                                        .unwrap_or_default()
+                                },
+                                move |ports| (cb.lock().unwrap())(ports),
+                            );
+                            *fallback_cb.lock().unwrap() = Some(poll_watcher);
+                        },
+                    );
+                    let _ = ignore_for_fallback;
+                    PortWatch::Stream {
+                        stream: Some(stream_watcher),
+                        fallback,
+                    }
+                }
+                Err(e) => {
+                    // Streaming unavailable: use the polling watcher directly.
+                    ui::warn_line(&format!(
+                        "port stream unavailable ({e}); polling every {}ms instead",
+                        spec.poll_interval_ms.max(500)
+                    ));
+                    let poll = spec.poll_interval_ms.max(500);
+                    let backend_for_probe = Arc::clone(&backend);
+                    let handle_for_probe = handle.clone();
+                    PortWatch::Poll(PortWatcher::spawn_with(
+                        poll,
+                        move || {
+                            backend_for_probe
+                                .listening_ports(&handle_for_probe)
+                                .unwrap_or_default()
+                        },
+                        on_change,
+                    ))
+                }
+            }
         } else if handle.backend == "mock" {
             // The in-memory mock has no network namespace to watch.
-            PortWatcher::spawn_with(spec.poll_interval_ms, Vec::new, on_change)
+            PortWatch::Poll(PortWatcher::spawn_with(
+                spec.poll_interval_ms,
+                Vec::new,
+                on_change,
+            ))
         } else {
-            PortWatcher::spawn(spec.poll_interval_ms, None, ignore, on_change)
+            PortWatch::Poll(PortWatcher::spawn(
+                spec.poll_interval_ms,
+                None,
+                ignore,
+                on_change,
+            ))
         };
         guard.watcher = Some(watcher);
     }
@@ -999,10 +1365,247 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         "received {} — cleaning up",
         signal_name(sig)
     ));
-    guard.run_cleanup(signal_name(sig));
+    timings.burn_ms = guard.run_cleanup(signal_name(sig));
     // Mark cleanup complete so Drop does not run it twice.
     armed.store(false, Ordering::SeqCst);
+    if args.timings {
+        print!("{}", render_timings(&timings));
+    }
     130
+}
+
+/// MCP `run` with `dry_run: true`: renders the plan + dry-run execution plan
+/// into a string instead of printing it. Returns `(text, ok)` where `ok` is
+/// the audit verdict (false = would have refused to boot).
+pub fn run_dry_run_capture(args: &RunArgs) -> (String, bool) {
+    let target = match resolve_target(args.target.as_deref()) {
+        Ok(t) => t,
+        Err(e) => return (format!("error: {e}"), false),
+    };
+    let id = format!("bb-dryrun-{}", std::process::id());
+    let plan = match build_plan(
+        &id,
+        &target,
+        args.tier,
+        args.profile,
+        args.net,
+        &args.allow,
+        &args.allow_upload,
+        args.gpu,
+        args.clipboard,
+        args.max_mem.clone(),
+        args.max_cpus,
+        args.max_disk.clone(),
+        &args.ports,
+        args.keep,
+        true,
+        false,
+        args.include_deps,
+        args.expose_lan,
+        args.fast,
+        &args.env,
+        args.exec.clone(),
+        args.cmd.clone(),
+    ) {
+        Ok(p) => p,
+        Err(e) => return (format!("error: {e}"), false),
+    };
+    let mut out = render_plan(&plan);
+    out.push('\n');
+    out.push_str("Execution plan (dry run — no VM is booted)\n");
+    out.push_str(&format!(
+        "  backend: {} ({})\n  1. create_instance  → {}\n",
+        plan.backend_id,
+        plan.spec.tier.description(),
+        plan.spec.workdir.display()
+    ));
+    out.push_str(&format!(
+        "  2. start            → {} (egress proxy, per-run token auth, net={})\n  3. sync_in          → {} sanitized bytes, one-way tar stream (no $HOME mounts)\n",
+        plan.backend_id,
+        plan.spec.net_mode,
+        plan.tar.len()
+    ));
+    if let Some(cmd) = &plan.spec.exec_cmd {
+        out.push_str(&format!("  4. exec             → {cmd}\n"));
+    } else {
+        match &plan.run_cmd {
+            Some(cmd) => out.push_str(&format!(
+                "  4. launch + watch   → {cmd} ({})\n",
+                if plan.run_cmd_detected {
+                    "auto-detected"
+                } else {
+                    "--cmd"
+                }
+            )),
+            None => out.push_str("  4. watch ports      → no run command detected\n"),
+        }
+    }
+    out.push_str(&format!(
+        "  5. cleanup          → {}\n",
+        if plan.spec.keep {
+            "stop + keep delta overlay (--keep); `burnbox pull` / `burnbox burn <id>`"
+        } else {
+            "stop + destroy sandbox + remove manifest (auto-burn)"
+        }
+    ));
+    let ok = plan.audit.passed;
+    if ok {
+        out.push_str("✓ dry run complete — plan is valid, nothing was booted\n");
+    } else {
+        out.push_str("✗ refusing to boot — isolation invariants failed (fail closed)\n");
+        for c in &plan.audit.checks {
+            if c.status == burnbox_core::types::CheckStatus::Fail {
+                out.push_str(&format!("    - {}: {}\n", c.label, c.detail));
+            }
+        }
+    }
+    (out, ok)
+}
+
+/// MCP `run` with a real boot: shells out to this same binary with `--exec`,
+/// captures stdout+stderr, and enforces the configured wall-clock timeout by
+/// killing the child (the child's own SIGTERM handler runs the CleanupGuard,
+/// so the sandbox is burned and nothing is orphaned — plus `burnbox gc` is the
+/// backstop). Returns the combined output and the child's exit code.
+pub fn run_exec_with_timeout_capture(
+    args: &RunArgs,
+    timeout_secs: u64,
+) -> Result<(String, i32), String> {
+    use std::io::Read;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let target = resolve_target(args.target.as_deref())?;
+    let mut argv: Vec<String> = vec![
+        "run".into(),
+        target.display().to_string(),
+        "--net".into(),
+        args.net.unwrap_or(NetMode::Allowlist).to_string(),
+    ];
+    if let Some(t) = args.tier {
+        argv.push("--tier".into());
+        argv.push(t.to_string());
+    }
+    if let Some(p) = args.profile {
+        argv.push("--profile".into());
+        argv.push(p.to_string());
+    }
+    for d in &args.allow {
+        argv.push("--allow".into());
+        argv.push(d.clone());
+    }
+    for d in &args.allow_upload {
+        argv.push("--allow-upload".into());
+        argv.push(d.clone());
+    }
+    if args.gpu {
+        argv.push("--gpu".into());
+    }
+    if let Some(c) = args.clipboard {
+        argv.push("--clipboard".into());
+        argv.push(if c { "on".into() } else { "off".into() });
+    }
+    if let Some(m) = &args.max_mem {
+        argv.push("--max-mem".into());
+        argv.push(m.clone());
+    }
+    if let Some(c) = args.max_cpus {
+        argv.push("--max-cpus".into());
+        argv.push(c.to_string());
+    }
+    if args.keep {
+        argv.push("--keep".into());
+    }
+    if args.dry_run {
+        argv.push("--dry-run".into());
+    }
+    if args.include_deps {
+        argv.push("--include-deps".into());
+    }
+    if args.fast {
+        argv.push("--fast".into());
+    }
+    for (k, v) in &args.env {
+        argv.push("--env".into());
+        argv.push(format!("{k}={v}"));
+    }
+    let exec = args
+        .exec
+        .clone()
+        .ok_or("the MCP run tool requires an exec command")?;
+    argv.push("--exec".into());
+    argv.push(exec);
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&argv)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("spawn burnbox run: {e}"))?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout.as_mut() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr.as_mut() {
+            let _ = s.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Some(s),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    timed_out = true;
+                    // SIGTERM lets the child's signal handler run the
+                    // CleanupGuard (burn the sandbox); SIGKILL is the fallback.
+                    let _ = std::process::Command::new("kill")
+                        .args(["-TERM", &child.id().to_string()])
+                        .status();
+                    let grace = Instant::now() + Duration::from_secs(10);
+                    let mut exited = false;
+                    while Instant::now() < grace {
+                        if matches!(child.try_wait(), Ok(Some(_))) {
+                            exited = true;
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    if !exited {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(format!("wait for burnbox run: {e}")),
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    let mut combined = String::new();
+    combined.push_str(&String::from_utf8_lossy(&stdout));
+    let err_text = String::from_utf8_lossy(&stderr);
+    if !err_text.trim().is_empty() {
+        if !combined.is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&err_text);
+    }
+    if timed_out {
+        return Err(format!(
+            "timed out after {timeout_secs}s — the sandbox was signalled and burned"
+        ));
+    }
+    let code = status.and_then(|s| s.code()).unwrap_or(1);
+    Ok((combined, code))
 }
 
 /// Environment a sandboxed tool reads to send HTTP(S) through the capability
@@ -1068,6 +1671,64 @@ pub mod test_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_size_envelopes_are_refused_before_booting() {
+        // `--max-mem 0` parsed fine and reached the boot path; a zero envelope
+        // is never a valid request.
+        let dir = std::env::temp_dir().join(format!("bb-zero-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let base = || crate::cli::AuditArgs {
+            target: Some(dir.display().to_string()),
+            tier: Some(Tier::Lite),
+            ..crate::cli::AuditArgs::default()
+        };
+        let err = audit_capture(&crate::cli::AuditArgs {
+            max_mem: Some("0".into()),
+            ..base()
+        })
+        .err()
+        .expect("zero --max-mem must be refused");
+        assert!(err.contains("--max-mem"), "{err}");
+        let err = audit_capture(&crate::cli::AuditArgs {
+            max_cpus: Some(0),
+            ..base()
+        })
+        .err()
+        .expect("zero --max-cpus must be refused");
+        assert!(err.contains("--max-cpus"), "{err}");
+        // `audit` passes no --max-disk, so check the disk branch directly.
+        let err = build_plan(
+            "bb-zero-disk",
+            &dir,
+            Some(Tier::Lite),
+            None,
+            None,
+            &[],
+            &[],
+            false,
+            None,
+            None,
+            None,
+            Some("0G".into()),
+            &[],
+            false,
+            true,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+        )
+        .err()
+        .expect("zero --max-disk must be refused");
+        assert!(err.contains("--max-disk"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn signal_flag_and_name_mapping() {

@@ -201,6 +201,30 @@ pub fn run() -> i32 {
             ui::warn_line(&format!("cannot determine Burnbox home: {e}"));
         }
     }
+    // Warm pool: how many pre-booted clones are ready for the fast path.
+    let pool = crate::warm::list_warm();
+    let alive = pool
+        .iter()
+        .filter(|m| crate::warm::warm_vm_alive(m))
+        .count();
+    if pool.is_empty() {
+        line(
+            "Warm pool",
+            "empty — `burnbox warm` pre-boots one so `burnbox run` starts in <1s",
+        );
+    } else {
+        line(
+            "Warm pool",
+            &format!(
+                "{alive} live of {} pooled ({})",
+                pool.len(),
+                pool.iter()
+                    .map(|m| m.id.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+    }
     let cfg_path = Config::config_path().ok();
     line(
         "Config file",

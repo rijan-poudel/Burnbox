@@ -6,6 +6,7 @@
 
 use crate::seatbelt::state_root;
 use crate::traits::{GuestTransport, HypervisorBackend, InstanceHandle, SnapshotMeta};
+use burnbox_core::procstream::ExecStream;
 use burnbox_core::types::{BackendCaps, PrereqReport, SandboxSpec, Tier};
 use burnbox_core::util::{now_iso8601, write_atomic, Json};
 use burnbox_core::Config;
@@ -631,6 +632,37 @@ impl HypervisorBackend for TartBackend {
 
     fn start(&self, handle: &InstanceHandle, spec: &SandboxSpec) -> Result<GuestTransport, String> {
         let vm = handle.vm_name.as_deref().ok_or("missing Tart VM name")?;
+        // A CLAIMED warm VM (burnbox warm) is already running under its own
+        // `tart run`, spawned by the pool builder. Spawning a second `tart run`
+        // on a running VM fails, so attach to the live one instead: wait for
+        // its IP and guest agent exactly like the cold path waits after boot.
+        if handle.meta.contains_key("warm_pool_id") {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            // The pool builder already recorded the VM's IP; ask `tart ip` only
+            // when the handle does not carry one (re-checking is one cheap call
+            // but the recorded address is the one the readiness probe used).
+            let mut ip: Option<IpAddr> = handle.guest_ip;
+            while ip.is_none() && Instant::now() < deadline {
+                if let Ok(out) = run_cmd("tart", &["ip", vm], None) {
+                    if let Ok(parsed) = out.lines().next().unwrap_or("").trim().parse::<IpAddr>() {
+                        ip = Some(parsed);
+                        break;
+                    }
+                }
+                thread::sleep(Duration::from_millis(250));
+            }
+            let ip = ip.ok_or_else(|| {
+                format!(
+                    "claimed warm VM '{vm}' is not answering (no IP). It may have stopped; \
+                     rebuild the pool with `burnbox warm --stop && burnbox warm`"
+                )
+            })?;
+            wait_for_guest_agent(vm, Duration::from_secs(30))?;
+            return Ok(GuestTransport {
+                kind: "tart-vm".into(),
+                endpoint: ip.to_string(),
+            });
+        }
         match softnet_privilege_state() {
             SoftnetPriv::NotInstalled => {
                 return Err(format!(
@@ -720,9 +752,9 @@ impl HypervisorBackend for TartBackend {
             .ok_or_else(|| format!("no stdin pipe for tart exec '{vm}'"))?;
         let payload = tar_bytes.to_vec();
         let writer = thread::spawn(move || {
-            let res = stdin.write_all(&payload).and_then(|_| stdin.flush());
-            // `stdin` drops here, closing the pipe: that is the EOF `tar xf -` waits for.
-            res
+            // `stdin` drops at the end of this closure, closing the pipe: that
+            // is the EOF `tar xf -` waits for.
+            stdin.write_all(&payload).and_then(|_| stdin.flush())
         });
         let result = child
             .wait_with_output()
@@ -836,6 +868,24 @@ impl HypervisorBackend for TartBackend {
             spawned.lock().unwrap().remove(&id);
         });
         Ok(())
+    }
+
+    /// Starts a **persistent** `tart exec` that prints a framed
+    /// `/proc/net/tcp{,6}` snapshot every 250 ms. The caller feeds its lines to
+    /// `portwatch::StreamParser` — one long-lived stream instead of a fresh
+    /// `tart exec` per poll.
+    ///
+    /// The guest script is a `while :; do ...; done` loop: nothing on the guest
+    /// needs cleanup, and killing the host-side child (dropping the stream)
+    /// ends it. Exit 125 from the agent (the CLI banner's `tart exec` can't
+    /// start the script) surfaces as an `Err` from the first read — the
+    /// watcher then gives up and the caller falls back to polling.
+    fn exec_stream(&self, handle: &InstanceHandle, cmd: &str) -> Result<ExecStream, String> {
+        let vm = handle.vm_name.as_deref().ok_or("missing Tart VM name")?;
+        let args = tart_exec_sh(vm, cmd, false);
+        let arg_refs: Vec<String> = args;
+        ExecStream::spawn("tart", &arg_refs, false)
+            .map_err(|e| format!("tart exec '{vm}' (stream): {e}"))
     }
 
     /// Reads the guest's own `/proc/net/tcp{,6}` so listening ports inside the
@@ -1232,6 +1282,127 @@ mod tests {
         let silent = describe_tart_exec_failure(&status_2, b"", b"");
         assert!(silent.contains("exit code 2"), "{silent}");
         assert!(silent.contains("no output"), "{silent}");
+    }
+
+    #[test]
+    fn start_attaches_to_an_already_running_warm_vm_instead_of_spawning_tart_run() {
+        // A claimed warm VM already has its own `tart run` (started by the pool
+        // builder). `start` must attach to it: asking for its IP and waiting on
+        // the guest agent, and NEVER spawning a second `tart run` (which fails
+        // on a running VM).
+        let dir = std::env::temp_dir().join(format!("bb-warm-attach-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let bin = dir.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let argv_log = dir.join("tart-argv.log");
+        let shim = bin.join("tart");
+        fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{log}'\nif [ \"$1\" = ip ]; then echo 203.0.113.7; exit 0; fi\nexit 0\n",
+                log = argv_log.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let old_path = std::env::var_os("PATH");
+        // The test binary's other threads don't call `tart`, so swapping PATH for
+        // the duration of this call is safe enough for a unit test.
+        let new_path = format!(
+            "{}:{}",
+            bin.display(),
+            old_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        );
+        std::env::set_var("PATH", &new_path);
+
+        let mut meta = BTreeMap::new();
+        meta.insert("warm_pool_id".to_string(), "warm-abc123".to_string());
+        let handle = InstanceHandle {
+            id: "bb-warm".into(),
+            backend: "tart".into(),
+            workdir: dir.clone(),
+            vm_name: Some("burnbox-warm-abc123".into()),
+            pid: None,
+            guest_ip: None,
+            meta,
+        };
+        let s = spec(Tier::Linux);
+        let backend = TartBackend::new();
+        let res = backend.start(&handle, &s);
+
+        if let Some(p) = old_path {
+            std::env::set_var("PATH", p);
+        }
+        let argv = fs::read_to_string(&argv_log).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir);
+
+        let t = res.expect("start must attach to the running warm VM");
+        assert_eq!(t.endpoint, "203.0.113.7", "must report the warm VM's IP");
+        assert!(
+            !argv.lines().any(|l| l.starts_with("run")),
+            "a claimed warm VM must NOT get a second `tart run`: {argv:?}"
+        );
+        assert!(argv.lines().any(|l| l == "ip burnbox-warm-abc123"), "{argv:?}");
+        assert!(
+            argv.lines().any(|l| l.starts_with("ip burnbox-warm-abc123 --resolver agent")),
+            "must wait for the guest agent: {argv:?}"
+        );
+        // With a recorded guest_ip on the handle, no `tart ip` lookup is needed.
+        let dir2 = std::env::temp_dir().join(format!("bb-warm-attach2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir2);
+        fs::create_dir_all(dir2.join("bin")).unwrap();
+        let log2 = dir2.join("tart-argv.log");
+        let shim2 = dir2.join("bin").join("tart");
+        fs::write(
+            &shim2,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> '{log}'\nexit 0\n",
+                log = log2.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&shim2, fs::Permissions::from_mode(0o755)).unwrap();
+        let old_path2 = std::env::var_os("PATH");
+        std::env::set_var(
+            "PATH",
+            format!(
+                "{}:{}",
+                dir2.join("bin").display(),
+                old_path2
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+        );
+        let mut meta2 = BTreeMap::new();
+        meta2.insert("warm_pool_id".to_string(), "warm-def456".to_string());
+        let handle2 = InstanceHandle {
+            id: "bb-warm2".into(),
+            backend: "tart".into(),
+            workdir: dir2.clone(),
+            vm_name: Some("burnbox-warm-def456".into()),
+            pid: None,
+            guest_ip: Some("198.51.100.9".parse().unwrap()),
+            meta: meta2,
+        };
+        let res2 = TartBackend::new().start(&handle2, &spec(Tier::Linux));
+        if let Some(p) = old_path2 {
+            std::env::set_var("PATH", p);
+        }
+        let argv2 = fs::read_to_string(&log2).unwrap_or_default();
+        let _ = fs::remove_dir_all(&dir2);
+        let t2 = res2.expect("start must attach with the recorded guest_ip");
+        assert_eq!(t2.endpoint, "198.51.100.9", "{argv2:?}");
+        assert!(
+            !argv2.lines().any(|l| l == "ip burnbox-warm-def456"),
+            "recorded guest_ip should skip the tart ip lookup: {argv2:?}"
+        );
+        assert!(!argv2.lines().any(|l| l.starts_with("run")), "{argv2:?}");
     }
 
     #[test]

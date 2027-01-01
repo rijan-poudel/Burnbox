@@ -10,28 +10,19 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReapReport {
     pub reaped: Vec<String>,
+    /// Running sandboxes whose owning process is still alive.
     pub skipped_live: Vec<String>,
+    /// Deliberately kept sandboxes (`--keep`): never reaped by plain `gc`.
+    pub skipped_kept: Vec<String>,
+    /// Orphans whose VM could not be deleted (e.g. tart missing): manifest kept.
+    pub skipped_unreaped: Vec<String>,
     pub errors: Vec<String>,
 }
 
-/// Returns true if a process with `pid` currently exists.
+/// Returns true if a process with `pid` currently exists (shared with the
+/// warm-pool reaper in `burnbox_core::util`).
 pub fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        Path::new(&format!("/proc/{pid}")).exists()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // kill -0 probe on POSIX hosts.
-        std::process::Command::new("kill")
-            .args(["-0", &pid.to_string()])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
+    burnbox_core::util::pid_alive(pid)
 }
 
 pub fn state_dir() -> Result<PathBuf, String> {
@@ -99,11 +90,14 @@ pub fn resolve_manifest(id: Option<&str>) -> Result<RunManifest, String> {
 }
 
 /// Removes manifests whose owning PID is gone (crashed CLI) without touching
-/// base images. Live runs are left alone.
-pub fn reap() -> Result<ReapReport, String> {
+/// base images. Live runs and deliberately kept sandboxes are left alone;
+/// `include_kept` also burns kept sandboxes (`burnbox gc --burn-kept`).
+pub fn reap(include_kept: bool) -> Result<ReapReport, String> {
     let mut report = ReapReport {
         reaped: Vec::new(),
         skipped_live: Vec::new(),
+        skipped_kept: Vec::new(),
+        skipped_unreaped: Vec::new(),
         errors: Vec::new(),
     };
     let dir = state_dir()?;
@@ -129,7 +123,39 @@ pub fn reap() -> Result<ReapReport, String> {
             report.skipped_live.push(m.id);
             continue;
         }
-        // Dead or kept-stale run: remove its runtime directory if it is under state/runs.
+        // A KEPT sandbox is deliberate user state (`--keep`): its VM, disk and
+        // workdir stay until the user burns it (`burnbox burn <id>`) or asks
+        // gc to burn everything (`burnbox gc --burn-kept`). Never reap it here.
+        if m.status == RunStatus::Kept && !include_kept {
+            report.skipped_kept.push(m.id);
+            continue;
+        }
+        // Dead/crashed run (`Running` with a gone pid): its sandbox is a true
+        // orphan. Stop it immediately, then destroy it when tart is present —
+        // by the recorded name (a claimed warm VM keeps `burnbox-warm-<hex>`),
+        // never a base image. If tart is missing or the stop/delete fails, the
+        // manifest is RETAINED so a later `burnbox gc` (with tart) can retry.
+        if m.backend == "tart" {
+            let vm = m.vm_name();
+            if burnbox_backend::is_protected_base(&vm, &burnbox_core::Config::builtin()) {
+                report
+                    .errors
+                    .push(format!("refusing to delete protected base image '{vm}'"));
+                report.skipped_unreaped.push(m.id.clone());
+                continue;
+            }
+            if let Err(e) = crate::warm::stop_and_delete_vm(&vm) {
+                // A VM that is already gone is not an error worth failing gc
+                // over; anything else (tart missing, a refused delete) keeps
+                // the manifest so a later gc retries instead of leaking it.
+                if !e.contains("not found") && !e.contains("does not exist") {
+                    report.errors.push(format!("{vm}: {e}"));
+                    report.skipped_unreaped.push(m.id.clone());
+                    continue;
+                }
+            }
+        }
+        // Remove its runtime directory if it is under state/runs.
         let runs_root = state_dir()?;
         if m.workdir.starts_with(&runs_root) && m.workdir != runs_root {
             if let Err(e) = burnbox_safety::safefs::remove_under(&runs_root, &m.workdir) {
@@ -186,6 +212,7 @@ pub fn test_manifest(id: &str, pid: u32, status: RunStatus) -> RunManifest {
         forwarded_ports: vec![],
         egress_token: "tok".into(),
         parent: None,
+        vm_name: None,
     }
 }
 

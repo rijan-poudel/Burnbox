@@ -40,7 +40,22 @@ jobs:
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.toml') }}
 
       - name: Clippy (workspace, all targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        shell: bash
+        run: |
+          set +e
+          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee clippy-output.txt
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            # Surface clippy diagnostics as check-run annotations: the raw job
+            # log is often unavailable to API clients, annotations are not.
+            sed -e 's/\x1b\[[0-9;]*m//g' clippy-output.txt \
+              | grep -nE "^(error|warning)|^\s*-->|^help:|^note:|^\s*\|" \
+              | head -120 \
+              | while IFS= read -r line; do
+                  echo "::error title=clippy::${line}"
+                done
+            exit "$status"
+          fi
 
       - name: Tests (workspace)
         shell: bash

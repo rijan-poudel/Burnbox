@@ -1,8 +1,11 @@
 //! `burnbox` — zero-trust ephemeral sandboxes for untrusted repos, build
 //! scripts, and AI agents.
 
+mod bench;
 mod cli;
 mod doctor;
+mod mcp;
+mod warm;
 mod setup;
 mod run;
 mod state;
@@ -18,6 +21,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Dying quietly on a closed pipe (`burnbox ls | head`) is standard Unix
+    // behaviour; Rust ignores SIGPIPE by default, which would panic instead.
+    run::restore_sigpipe_default();
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.iter().any(|a| a == "--version" || a == "-V" || a == "version") {
         println!("burnbox {}", env!("CARGO_PKG_VERSION"));
@@ -40,13 +46,20 @@ fn main() -> ExitCode {
         cli::Command::Init(args) => cmd_init(&args),
         cli::Command::Setup(args) => setup::cmd_setup(&args),
         cli::Command::Doctor => doctor::run(),
-        cli::Command::Ls => cmd_ls(),
+        cli::Command::Ls(args) => cmd_ls(&args),
         cli::Command::Ports(id) => cmd_ports(id.as_deref()),
         cli::Command::Diff(id) => cmd_diff(id.as_deref()),
         cli::Command::Pull(args) => cmd_pull(&args),
         cli::Command::Undo(id) => cmd_undo(id.as_deref()),
         cli::Command::Burn(args) => cmd_burn(&args),
-        cli::Command::Gc => cmd_gc(),
+        cli::Command::Gc(args) => cmd_gc(&args),
+        cli::Command::Warm(args) => warm::cmd_warm(&args),
+        cli::Command::Bench(args) => bench::cmd_bench(&args),
+        cli::Command::Mcp(args) => mcp::cmd_mcp(&args),
+        cli::Command::McpHelp => {
+            print!("{}", cli::MCP_HELP_TEXT);
+            0
+        }
     };
     ExitCode::from(code as u8)
 }
@@ -173,7 +186,66 @@ fn cmd_init(args: &cli::InitArgs) -> i32 {
     rc
 }
 
-fn cmd_ls() -> i32 {
+/// `burnbox ls --json`: one JSON object for scripts and agents.
+///
+/// Shape: `{"sandboxes":[{id,status,tier,pid,alive,disk_bytes,target,backend}],
+/// "warm_pool":[{id,status,tier,net,alive,vm_name}],"state_bytes":N,
+/// "backups_bytes":N,"home":"..."}`.
+fn print_ls_json(manifests: &[RunManifest]) -> i32 {
+    use burnbox_core::util::Json;
+    use std::collections::BTreeMap;
+    let mut sandboxes = Vec::new();
+    for m in manifests {
+        let mut o = BTreeMap::new();
+        o.insert("id".into(), Json::Str(m.id.clone()));
+        o.insert("status".into(), Json::Str(m.status.to_string()));
+        o.insert("tier".into(), Json::Str(m.tier.as_str().into()));
+        o.insert("backend".into(), Json::Str(m.backend.clone()));
+        o.insert("pid".into(), Json::Num(m.pid as i64));
+        o.insert(
+            "alive".into(),
+            Json::Bool(m.status == RunStatus::Running && state::pid_alive(m.pid)),
+        );
+        o.insert("disk_bytes".into(), Json::Num(dir_size(&m.workdir) as i64));
+        o.insert("target".into(), Json::Str(m.target.display().to_string()));
+        o.insert("keep".into(), Json::Bool(m.keep));
+        if let Some(parent) = &m.parent {
+            o.insert("parent".into(), Json::Str(parent.clone()));
+        }
+        sandboxes.push(Json::Obj(o));
+    }
+    let mut pool = Vec::new();
+    for w in warm::list_warm() {
+        let mut o = BTreeMap::new();
+        o.insert("id".into(), Json::Str(w.id.clone()));
+        o.insert("status".into(), Json::Str(w.status.to_string()));
+        o.insert("tier".into(), Json::Str(w.tier.as_str().into()));
+        o.insert("net".into(), Json::Str(w.net.as_str().into()));
+        o.insert("backend".into(), Json::Str(w.backend.clone()));
+        o.insert("alive".into(), Json::Bool(warm::warm_vm_alive(&w)));
+        o.insert("vm_name".into(), Json::Str(w.vm_name()));
+        pool.push(Json::Obj(o));
+    }
+    let (state_bytes, backups_bytes) = match burnbox_home() {
+        Ok(home) => (
+            dir_size(&home.join("state").join("runs")) as i64,
+            dir_size(&home.join("backups")) as i64,
+        ),
+        Err(_) => (0, 0),
+    };
+    let mut root = BTreeMap::new();
+    root.insert("sandboxes".into(), Json::Arr(sandboxes));
+    root.insert("warm_pool".into(), Json::Arr(pool));
+    root.insert("state_bytes".into(), Json::Num(state_bytes));
+    root.insert("backups_bytes".into(), Json::Num(backups_bytes));
+    if let Ok(home) = burnbox_home() {
+        root.insert("home".into(), Json::Str(home.display().to_string()));
+    }
+    println!("{}", Json::Obj(root).to_json_string());
+    0
+}
+
+fn cmd_ls(args: &cli::LsArgs) -> i32 {
     let manifests = match state::list_manifests() {
         Ok(m) => m,
         Err(e) => {
@@ -181,6 +253,9 @@ fn cmd_ls() -> i32 {
             return 1;
         }
     };
+    if args.json {
+        return print_ls_json(&manifests);
+    }
     println!("{}", ui::bold("Sandboxes"));
     if manifests.is_empty() {
         println!("  (none) — start one with `burnbox run <target>`");
@@ -202,6 +277,20 @@ fn cmd_ls() -> i32 {
                 format_bytes(disk),
                 m.target.display()
             );
+        }
+    }
+    let warm_lines = warm::ls_lines();
+    println!();
+    println!("{}", ui::bold("Warm pool (burnbox warm)"));
+    if warm_lines.is_empty() {
+        println!("  (none) — pre-boot one with `burnbox warm` so `burnbox run` claims it in <1s");
+    } else {
+        println!(
+            "  {:<28} {:<8} {:<8} {:<10} {:<8} VM",
+            "WARM ID", "STATUS", "TIER", "NET", "ALIVE"
+        );
+        for line in &warm_lines {
+            println!("{line}");
         }
     }
     println!();
@@ -321,40 +410,83 @@ fn cmd_pull(args: &cli::PullArgs) -> i32 {
     } else {
         mirror.clone()
     };
-    match pull_changes(
-        &m.target,
-        &guest_root,
-        &baseline,
-        args.subpath.as_deref(),
-        args.force,
-        &backups,
-        &m.id,
-    ) {
-        Ok(report) => {
-            if report.applied.is_empty() {
-                println!("(nothing to pull)");
-            } else {
-                ui::ok_line(&format!("pulled {} files into {}", report.applied.len(), m.target.display()));
-                for f in &report.applied {
-                    println!("  + {f}");
-                }
-                if !report.backed_up.is_empty() {
+    if args.dry_run {
+        // Preview only: show what would change, touch nothing on the host.
+        match compute_diff(&m.target, &guest_root) {
+            Ok(changes) => {
+                let selected: Vec<_> = changes
+                    .iter()
+                    .filter(|c| match &args.subpath {
+                        None => true,
+                        Some(sub) => {
+                            let sub = sub.trim_end_matches('/');
+                            c.path == sub || c.path.starts_with(&format!("{sub}/"))
+                        }
+                    })
+                    .collect();
+                if selected.is_empty() {
+                    println!("(nothing to pull)");
+                } else {
                     println!(
-                        "  {} overwritten host files backed up ({}); undo with `burnbox undo {}`",
-                        ui::dim("backup:"),
-                        report.backed_up.len(),
-                        m.id
+                        "Preview — nothing written to {}. Re-run without --dry-run to apply:",
+                        m.target.display()
                     );
+                    for c in &selected {
+                        let rel = match &c.kind {
+                            burnbox_safety::pull::ChangeKind::Added(_) => "added",
+                            burnbox_safety::pull::ChangeKind::Modified { .. } => "modified",
+                            burnbox_safety::pull::ChangeKind::Deleted(_) => "deleted",
+                        };
+                        println!("  {rel:9} {}", c.path);
+                    }
                 }
+                0
             }
-            if let Some(snap) = pulled_snapshot(&m) {
-                let _ = fs::remove_dir_all(snap);
+            Err(e) => {
+                ui::err_line(&e);
+                1
             }
-            0
         }
-        Err(e) => {
-            ui::err_line(&e);
-            1
+    } else {
+        match pull_changes(
+            &m.target,
+            &guest_root,
+            &baseline,
+            args.subpath.as_deref(),
+            args.force,
+            &backups,
+            &m.id,
+        ) {
+            Ok(report) => {
+                if report.applied.is_empty() {
+                    println!("(nothing to pull)");
+                } else {
+                    ui::ok_line(&format!(
+                        "pulled {} files into {}",
+                        report.applied.len(),
+                        m.target.display()
+                    ));
+                    for f in &report.applied {
+                        println!("  + {f}");
+                    }
+                    if !report.backed_up.is_empty() {
+                        println!(
+                            "  {} overwritten host files backed up ({}); undo with `burnbox undo {}`",
+                            ui::dim("backup:"),
+                            report.backed_up.len(),
+                            m.id
+                        );
+                    }
+                }
+                if let Some(snap) = pulled_snapshot(&m) {
+                    let _ = fs::remove_dir_all(snap);
+                }
+                0
+            }
+            Err(e) => {
+                ui::err_line(&e);
+                1
+            }
         }
     }
 }
@@ -399,85 +531,112 @@ fn cmd_undo(id: Option<&str>) -> i32 {
     }
 }
 
-fn cmd_burn(args: &cli::BurnArgs) -> i32 {
+/// Result of stopping + deleting sandboxes, without any printing, so both the
+/// CLI (`cmd_burn`) and the MCP server can use it.
+pub struct BurnOutcome {
+    pub burned: Vec<String>,
+    pub warnings: Vec<String>,
+    pub rc: i32,
+}
+
+/// Stops and deletes sandboxes. Never deletes base images: only the per-run
+/// workdir under `state/runs` and the per-run Tart clone. `all = true` also
+/// stops live runs (the CLI's `burn --all`).
+pub fn burn_outcome(args: &cli::BurnArgs) -> BurnOutcome {
+    let mut out = BurnOutcome {
+        burned: Vec::new(),
+        warnings: Vec::new(),
+        rc: 0,
+    };
     let targets: Vec<RunManifest> = if args.all {
         match state::list_manifests() {
             Ok(m) => m,
             Err(e) => {
-                ui::err_line(&e);
-                return 1;
+                out.warnings.push(e);
+                out.rc = 1;
+                return out;
             }
         }
     } else if let Some(id) = &args.run_id {
         match state::resolve_manifest(Some(id)) {
             Ok(m) => vec![m],
             Err(e) => {
-                ui::err_line(&e);
-                return 1;
+                out.warnings.push(e);
+                out.rc = 1;
+                return out;
             }
         }
     } else {
-        ui::err_line("specify a RUN_ID or --all");
-        return 2;
+        out.warnings.push("specify a RUN_ID or --all".into());
+        out.rc = 2;
+        return out;
     };
-    if targets.is_empty() {
-        println!("(nothing to burn)");
-        return 0;
-    }
-    let mut rc = 0;
     for m in &targets {
         if m.status == RunStatus::Running && state::pid_alive(m.pid) && !args.all {
-            ui::warn_line(&format!(
+            out.warnings.push(format!(
                 "{} is still running (pid {}); stop it first or wait for auto-burn",
                 m.id, m.pid
             ));
-            rc = 1;
+            out.rc = 1;
             continue;
         }
-        // Never delete base images: only the per-run workdir under state/runs.
         let runs_root = match state::state_dir() {
             Ok(r) => r,
             Err(e) => {
-                ui::err_line(&e);
-                return 1;
+                out.warnings.push(e);
+                out.rc = 1;
+                return out;
             }
         };
         if m.tier.backend_id() == "tart" && m.backend == "tart" {
-            let vm = format!("burnbox-{}", m.id);
+            let vm = m.vm_name();
             if burnbox_backend::is_protected_base(&vm, &Config::builtin()) {
-                ui::warn_line(&format!("refusing to delete protected base image '{vm}'"));
-                rc = 1;
+                out.warnings
+                    .push(format!("refusing to delete protected base image '{vm}'"));
+                out.rc = 1;
                 continue;
             }
-            if std::env::var("PATH")
-                .unwrap_or_default()
-                .split(':')
-                .any(|d| Path::new(d).join("tart").is_file())
-            {
-                let _ = std::process::Command::new("tart")
-                    .args(["stop", &vm])
-                    .status();
-                let _ = std::process::Command::new("tart")
-                    .args(["delete", &vm])
-                    .status();
+            // If tart is missing or the delete fails, keep the manifest: it is
+            // the only record of which VM still exists, so a later
+            // `burnbox burn` / `burnbox gc` (with tart present) can finish the
+            // job. Reporting "burned" for a VM that is still running is a lie.
+            if let Err(e) = warm::stop_and_delete_vm(&vm) {
+                out.warnings.push(format!("{vm}: {e} (manifest kept for retry)"));
+                out.rc = 1;
+                continue;
             }
         }
         if m.workdir.starts_with(&runs_root) && m.workdir != runs_root {
             if let Err(e) = burnbox_safety::safefs::remove_under(&runs_root, &m.workdir) {
-                ui::warn_line(&format!("{}: {e}", m.workdir.display()));
-                rc = 1;
+                out.warnings.push(format!("{}: {e}", m.workdir.display()));
+                out.rc = 1;
             }
         }
         if let Ok(p) = state::manifest_path(&m.id) {
             let _ = fs::remove_file(p);
         }
-        ui::ok_line(&format!("burned {} (base images untouched)", m.id));
+        out.burned.push(m.id.clone());
     }
-    rc
+    out
 }
 
-fn cmd_gc() -> i32 {
-    let report = match state::reap() {
+fn cmd_burn(args: &cli::BurnArgs) -> i32 {
+    let outcome = burn_outcome(args);
+    if outcome.burned.is_empty() && outcome.warnings.is_empty() {
+        println!("(nothing to burn)");
+        return 0;
+    }
+    for w in &outcome.warnings {
+        ui::warn_line(w);
+    }
+    for id in &outcome.burned {
+        ui::ok_line(&format!("burned {} (base images untouched)", id));
+    }
+    outcome.rc
+}
+
+fn cmd_gc(args: &cli::GcArgs) -> i32 {
+    let report = match state::reap(args.burn_kept) {
         Ok(r) => r,
         Err(e) => {
             ui::err_line(&e);
@@ -485,6 +644,7 @@ fn cmd_gc() -> i32 {
         }
     };
     let stale = state::reap_stale_dirs();
+    let warm_report = warm::reap_warm();
     println!("{}", ui::bold("burnbox gc — orphan reaper"));
     for id in &report.reaped {
         println!("  {} reaped dead sandbox {}", ui::green("✓"), id);
@@ -492,13 +652,41 @@ fn cmd_gc() -> i32 {
     for id in &report.skipped_live {
         println!("  {} skipped live sandbox {}", ui::dim("·"), id);
     }
+    for id in &report.skipped_kept {
+        println!(
+            "  {} kept sandbox {} (kept on purpose — burn it with `burnbox burn {}`)",
+            ui::dim("·"),
+            id,
+            id
+        );
+    }
+    for id in &report.skipped_unreaped {
+        println!(
+            "  {} could not reap {} — manifest kept so the next gc retries",
+            ui::dim("·"),
+            id
+        );
+    }
     for id in &stale {
         println!("  {} removed stale run dir {}", ui::green("✓"), id);
     }
-    for e in &report.errors {
+    for id in &warm_report.reaped {
+        println!("  {} reaped dead warm sandbox {}", ui::green("✓"), id);
+    }
+    for id in &warm_report.orphaned_claims {
+        println!("  {} reclaimed orphaned warm claim {}", ui::green("✓"), id);
+    }
+    for id in &warm_report.live {
+        println!("  {} kept live warm sandbox {}", ui::dim("·"), id);
+    }
+    for e in report.errors.iter().chain(warm_report.errors.iter()) {
         ui::warn_line(e);
     }
-    if report.reaped.is_empty() && stale.is_empty() {
+    if report.reaped.is_empty()
+        && stale.is_empty()
+        && warm_report.reaped.is_empty()
+        && warm_report.orphaned_claims.is_empty()
+    {
         println!("  (no orphaned sandboxes)");
     }
     0
@@ -523,4 +711,17 @@ fn dir_size(path: &Path) -> u64 {
         }
     }
     total
+}
+
+/// Crate-wide lock for tests that mutate process-global environment variables
+/// (`BURNBOX_HOME`, `BURNBOX_USE_MOCK`, …). Rust runs all unit tests of a
+/// binary in ONE process on many threads, so a per-module mutex does not stop
+/// a `warm` test from observing an `mcp` test's temp home (or vice versa).
+/// Every such test takes this single lock.
+#[cfg(test)]
+pub(crate) mod test_env {
+    pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 }

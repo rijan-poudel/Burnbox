@@ -5,7 +5,7 @@
 //! without protocol-aware proxies.
 
 use crate::egress::bridge_streams;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -75,6 +75,8 @@ impl ForwardResult {
 struct ActiveForward {
     result: ForwardResult,
     shutdown: Arc<AtomicBool>,
+    /// Address a self-connect is sent to so a blocking `accept()` wakes up.
+    wake_addr: SocketAddr,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -124,9 +126,19 @@ impl PortMap {
         let host_addr = listener
             .local_addr()
             .map_err(|e| e.to_string())?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|e| e.to_string())?;
+        // Blocking accept: the previous loop made the listener non-blocking and
+        // slept 20 ms whenever nothing was pending, so every first request to
+        // an idle proxy paid up to 20 ms of pure latency. `stop()` now wakes the
+        // blocked `accept()` with a self-connect instead (see below), which is
+        // both instant for clients and cheap for the CPU. A blocking listener
+        // also means accepted sockets are blocking on macOS too (accept inherits
+        // the listener's flags there), so bridges always get a blocking stream.
+        let wake_host = match host_addr.ip() {
+            IpAddr::V4(ip) if ip == Ipv4Addr::UNSPECIFIED => IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V6(ip) if ip == Ipv6Addr::UNSPECIFIED => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            other => other,
+        };
+        let wake_addr = SocketAddr::new(wake_host, host_addr.port());
         let shutdown = Arc::new(AtomicBool::new(false));
         let stop = Arc::clone(&shutdown);
         let global = Arc::clone(&self.global_shutdown);
@@ -139,12 +151,13 @@ impl PortMap {
             while !stop.load(Ordering::Relaxed) && !global.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((host_stream, _)) => {
-                        // The listener is non-blocking so we can poll the shutdown
-                        // flag. On macOS/BSD `accept()` inherits O_NONBLOCK onto the
-                        // accepted socket (Linux clears it), which makes every read
-                        // in a bridge fail with `WouldBlock` the moment the peer has
-                        // not written yet — the bridge then tears the connection down
-                        // mid-response. Always hand bridges a blocking stream.
+                        if stop.load(Ordering::Relaxed) || global.load(Ordering::Relaxed) {
+                            // The self-connect wake-up from `stop()`: drop it and exit.
+                            break;
+                        }
+                        // On macOS/BSD `accept()` inherits the listener's flags;
+                        // make sure a bridge never sees a non-blocking stream even
+                        // if something upstream flips the mode.
                         if let Err(e) = host_stream.set_nonblocking(false) {
                             eprintln!("[proxy] guest :{guest_port} accept: {e}");
                             continue;
@@ -156,9 +169,7 @@ impl PortMap {
                             }
                         });
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(20));
-                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => break,
                 }
             }
@@ -166,6 +177,7 @@ impl PortMap {
         self.forwards.lock().unwrap().push(ActiveForward {
             result: result.clone(),
             shutdown,
+            wake_addr,
             thread: Some(thread),
         });
         Ok(result)
@@ -185,6 +197,9 @@ impl PortMap {
         let mut forwards = self.forwards.lock().unwrap();
         for f in forwards.drain(..) {
             f.shutdown.store(true, Ordering::Relaxed);
+            // Wake the accept loop: it is blocked in `accept()`, and the flag is
+            // only checked after a connection returns.
+            let _ = TcpStream::connect_timeout(&f.wake_addr, Duration::from_millis(200));
             if let Some(t) = f.thread {
                 let _ = t.join();
             }
@@ -298,12 +313,14 @@ mod tests {
         (flags >= 0).then_some(flags & O_NONBLOCK != 0)
     }
 
-    /// The listener is non-blocking so its accept loop can poll shutdown; on
-    /// macOS/BSD `accept()` inherits O_NONBLOCK onto the accepted socket while
-    /// Linux clears it. Bridges must always be handed a blocking stream, or
-    /// their first read fails with WouldBlock and the response is cut off.
+    /// Bridges must always be handed a blocking stream: on macOS/BSD `accept()`
+    /// inherits the listener's flags, and a non-blocking stream made every
+    /// bridge read fail with `WouldBlock` the moment the peer had not written
+    /// yet — the response was truncated mid-flight. The listener is blocking
+    /// now; this test pins the guarantee and also measures that `stop()` wakes
+    /// a parked accept loop promptly (no sleep-poll).
     #[test]
-    fn bridges_receive_blocking_streams_even_though_the_listener_is_nonblocking() {
+    fn bridges_receive_blocking_streams_and_stop_wakes_the_accept_loop() {
         use std::sync::mpsc;
         let (tx, rx) = mpsc::channel::<&'static str>();
         let probe = move |_guest_port: u16, host_stream: TcpStream| -> Result<(), String> {
@@ -342,6 +359,46 @@ mod tests {
             "blocked-until-data",
             "bridge read returned early — accepted socket inherited O_NONBLOCK"
         );
+        // The accept loop is parked in a blocking accept right now; stop() must
+        // wake and join it well under the old 20ms poll period, and never hang.
+        let t = std::time::Instant::now();
         map.stop();
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "stop() must wake the blocked accept loop: {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn idle_proxy_roundtrip_has_no_poll_delay() {
+        // First-request latency through a fresh idle forward: with the old
+        // 20 ms non-blocking poll this measured ~20 ms on average; a blocking
+        // accept makes it sub-millisecond. Keep the bound generous (CI hosts).
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let guest_port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"pong");
+        });
+        let map = PortMap::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let f = map.forward(guest_port, None, Arc::new(LoopbackBridge)).unwrap();
+        // Give the accept loop a moment to park in accept().
+        thread::sleep(Duration::from_millis(100));
+        let t = std::time::Instant::now();
+        let mut client = TcpStream::connect(f.host_addr).unwrap();
+        client.write_all(b"ping").unwrap();
+        let mut resp = [0u8; 4];
+        client.read_exact(&mut resp).unwrap();
+        let elapsed = t.elapsed();
+        assert_eq!(&resp, b"pong");
+        assert!(
+            elapsed < Duration::from_millis(15),
+            "idle proxy first-byte took {elapsed:?} (poll delay?)"
+        );
+        map.stop();
+        let _ = server.join();
     }
 }

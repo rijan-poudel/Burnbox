@@ -18,9 +18,58 @@ pub struct ProfileSpec {
     pub auto_burn: bool,
 }
 
-pub fn domain_matches(pattern: &str, host: &str) -> bool {
+/// Canonicalizes a host or allowlist entry to the bare lowercase hostname:
+/// strips an optional `scheme://`, a `/path`, a `:port`, brackets around an
+/// IPv6 literal, and a trailing dot.
+///
+/// Users type `--allow https://api.example.com/v1` as often as
+/// `--allow api.example.com`; both must mean the same allowlist entry. Errors
+/// on empty input, embedded whitespace, or an unclosed `[`.
+pub fn normalize_host(raw: &str) -> Result<String, String> {
+    let s = raw.trim();
+    if s.is_empty() || s.contains(char::is_whitespace) {
+        return Err(format!("invalid host '{raw}'"));
+    }
+    let authority = if let Some(rest) = s.split_once("://").map(|(_, a)| a) {
+        rest.split('/').next().unwrap_or("")
+    } else {
+        s.split('/').next().unwrap_or(s)
+    };
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        let end = rest.find(']').ok_or_else(|| format!("invalid IPv6 host '{raw}'"))?;
+        &rest[..end]
+    } else if authority.matches(':').count() == 1 {
+        authority.rsplit_once(':').unwrap().0
+    } else {
+        authority
+    };
     let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let pattern = pattern.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() {
+        return Err(format!("empty host in '{raw}'"));
+    }
+    Ok(host)
+}
+
+/// Normalizes an allowlist entry: a leading `*.` wildcard is kept, the rest
+/// goes through [`normalize_host`] so `https://api.example.com/v1` and
+/// `api.example.com` are the same entry.
+pub fn normalize_domain_pattern(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (wildcard, rest) = match trimmed.strip_prefix("*.") {
+        Some(rest) => (true, rest),
+        None => (false, trimmed),
+    };
+    let host = normalize_host(rest).unwrap_or_else(|_| rest.trim_end_matches('.').to_ascii_lowercase());
+    if wildcard {
+        format!("*.{host}")
+    } else {
+        host
+    }
+}
+
+pub fn domain_matches(pattern: &str, host: &str) -> bool {
+    let host = normalize_host(host).unwrap_or_else(|_| host.trim_end_matches('.').to_ascii_lowercase());
+    let pattern = normalize_domain_pattern(pattern);
     if let Some(suffix) = pattern.strip_prefix("*.") {
         host.ends_with(suffix) && host.len() > suffix.len()
     } else {
@@ -130,7 +179,24 @@ pub fn build_spec(
             .join(&id)
     });
     let egress_log = workdir.join("egress.log");
-    let mut read_only = p.read_only_domains.clone();
+    // Every allowlist entry goes through one normalizer: a user who types
+    // `--allow https://api.example.com/v1` gets the same entry as
+    // `--allow api.example.com`, and `*.` wildcards keep their prefix.
+    let allow_domains: Vec<String> = allow_domains
+        .iter()
+        .map(|d| normalize_domain_pattern(d))
+        .filter(|d| !d.is_empty())
+        .collect();
+    let allow_upload_domains: Vec<String> = allow_upload_domains
+        .iter()
+        .map(|d| normalize_domain_pattern(d))
+        .filter(|d| !d.is_empty())
+        .collect();
+    let mut read_only: Vec<String> = p
+        .read_only_domains
+        .iter()
+        .map(|d| normalize_domain_pattern(d))
+        .collect();
     for domain in &allow_domains {
         if !read_only.iter().any(|d| d.eq_ignore_ascii_case(domain)) {
             read_only.push(domain.clone());
@@ -182,6 +248,63 @@ mod tests {
         assert!(!domain_matches("*.npmjs.org", "npmjs.org"));
         assert!(domain_matches("PYPI.ORG.", "pypi.org"));
         assert!(!domain_matches("pypi.org", "evil-pypi.org"));
+    }
+
+    #[test]
+    fn allowlist_entries_may_be_typed_as_urls_and_still_match() {
+        // A user typing `--allow https://api.example.com/v1` must get the same
+        // entry as `--allow api.example.com` (and the wildcard form works too).
+        for typed in [
+            "https://api.example.com/v1",
+            "http://api.example.com:8443",
+            "API.Example.COM.",
+            "api.example.com:443",
+            "api.example.com",
+        ] {
+            assert_eq!(
+                normalize_domain_pattern(typed),
+                "api.example.com",
+                "normalizing {typed}"
+            );
+            assert!(domain_matches(typed, "api.example.com"), "{typed} must match");
+            assert!(
+                domain_matches(typed, "https://api.example.com/other"),
+                "{typed} must match a URL request host"
+            );
+        }
+        assert_eq!(normalize_domain_pattern("*.NPMJS.org"), "*.npmjs.org");
+        assert!(domain_matches("https://*.npmjs.org", "registry.npmjs.org"));
+        assert!(!domain_matches("https://*.npmjs.org", "npmjs.org"));
+
+        // And the CLI path (`build_spec`) stores the normalized entries.
+        let spec = build_spec(
+            "bb-url".into(),
+            PathBuf::from("/tmp"),
+            crate::types::Tier::Linux,
+            Profile::Web,
+            &Config::builtin(),
+            None,
+            vec!["https://api.example.com/v1".into(), "*.npmjs.org".into()],
+            vec!["https://upload.example.com".into()],
+            false,
+            None,
+            None,
+            None,
+            None,
+            vec![],
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            vec![],
+            None,
+            None,
+        );
+        assert_eq!(spec.allow_domains, vec!["api.example.com", "*.npmjs.org"]);
+        assert_eq!(spec.allow_upload_domains, vec!["upload.example.com"]);
+        assert!(spec.read_only_domains.iter().any(|d| d == "api.example.com"));
     }
 
     #[test]

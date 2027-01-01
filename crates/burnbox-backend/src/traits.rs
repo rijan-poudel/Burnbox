@@ -7,6 +7,7 @@
 use burnbox_core::types::{BackendCaps, PrereqReport, SandboxSpec};
 use burnbox_core::Config;
 use burnbox_net::egress::bridge_streams;
+use burnbox_core::procstream::ExecStream;
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -88,6 +89,29 @@ pub trait HypervisorBackend: Send + Sync {
             None,
             burnbox_net::DEFAULT_IGNORE_PORTS,
         ))
+    }
+
+    /// Starts a long-running command whose stdout is streamed to the caller
+    /// line by line. Default: no streaming support (callers fall back to
+    /// polling `listening_ports`).
+    fn exec_stream(
+        &self,
+        _handle: &InstanceHandle,
+        _cmd: &str,
+    ) -> Result<ExecStream, String> {
+        Err(format!(
+            "backend '{}' cannot stream exec output",
+            self.id()
+        ))
+    }
+
+    /// Tells the backend that a pre-booted warm sandbox (claimed from the
+    /// `burnbox warm` pool) is now this run's sandbox. Real backends need
+    /// nothing — the VM is already running under its own `tart run` and is
+    /// addressed by name. The deterministic mock backend registers the
+    /// instance so `sync_in`/`exec`/`destroy` behave like a created one.
+    fn adopt_warm(&self, _handle: &InstanceHandle) -> Result<(), String> {
+        Ok(())
     }
 
     /// Host-side address a guest can dial to reach a listener on this host

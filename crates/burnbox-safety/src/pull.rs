@@ -36,6 +36,32 @@ pub fn validate_rel_path(rel: &str) -> Result<PathBuf, String> {
     Ok(p.to_path_buf())
 }
 
+/// Refuses to touch a host path that would be reached through a symlinked
+/// directory (`host_root/sub -> /etc`, pulling `sub/x`). Every ancestor between
+/// `root` and the file must be a real directory, not a symlink.
+fn ensure_real_ancestors(root: &Path, rel: &Path) -> Result<(), String> {
+    let mut cur = root.to_path_buf();
+    let comps: Vec<_> = rel.components().collect();
+    for (i, comp) in comps.iter().enumerate() {
+        cur.push(comp.as_os_str());
+        if i + 1 == comps.len() {
+            break;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(format!(
+                    "refusing to pull through symlinked host directory '{}'",
+                    cur.display()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) => return Err(format!("{}: {e}", cur.display())),
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangeKind {
     Added(String),
@@ -244,6 +270,7 @@ pub fn pull_changes(
 
     for change in &selected {
         let rel = validate_rel_path(&change.path)?;
+        ensure_real_ancestors(host_root, &rel)?;
         let host_path = host_root.join(&rel);
         // Back up any file that currently exists on the host (including files
         // about to be deleted), and remove any file newly created by the run.
@@ -307,6 +334,7 @@ pub fn undo(run_id: &str, backups_root: &Path, host_root: &Path) -> Result<Vec<S
     for item in restored {
         let rel = item.as_str().ok_or("invalid backup manifest entry")?;
         let path = validate_rel_path(rel)?;
+        ensure_real_ancestors(host_root, &path)?;
         let backup = bdir.join(&path);
         let data = fs::read(&backup).map_err(|e| format!("read backup {}: {e}", backup.display()))?;
         let target = host_root.join(&path);
@@ -319,6 +347,7 @@ pub fn undo(run_id: &str, backups_root: &Path, host_root: &Path) -> Result<Vec<S
     for item in added {
         if let Some(rel) = item.as_str() {
             let path = validate_rel_path(rel)?;
+            ensure_real_ancestors(host_root, &path)?;
             let target = host_root.join(&path);
             if target.is_file() {
                 fs::remove_file(&target).map_err(|e| format!("remove {}: {e}", target.display()))?;
@@ -331,14 +360,43 @@ pub fn undo(run_id: &str, backups_root: &Path, host_root: &Path) -> Result<Vec<S
 
 /// Extracts a tar payload from a sandbox to a staging directory (used by `pull`)
 /// while applying the same path validation.
+///
+/// Only regular files and directories are extracted: a symlink entry is
+/// refused outright (nothing in a pull payload may create a link on the host),
+/// and after creating parents the canonicalized parent must still be inside the
+/// staging root — a tar-slip check that catches any path trick lexical
+/// validation missed.
 pub fn extract_pull_payload(archive: &[u8], staging: &Path) -> Result<Vec<String>, String> {
+    use burnbox_core::util::TarKind;
     let entries = read_tar(archive)?;
+    fs::create_dir_all(staging).map_err(|e| format!("create {}: {e}", staging.display()))?;
+    let staging_canon = fs::canonicalize(staging)
+        .map_err(|e| format!("canonicalize {}: {e}", staging.display()))?;
     let mut names = Vec::new();
     for entry in entries {
         let rel = validate_rel_path(&entry.path)?;
+        match entry.kind {
+            TarKind::Symlink => {
+                return Err(format!(
+                    "refusing symlink entry '{}' in a pull payload",
+                    entry.path
+                ));
+            }
+            TarKind::Dir => continue,
+            TarKind::File => {}
+        }
+        ensure_real_ancestors(staging, &rel)?;
         let target = staging.join(&rel);
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            let parent_canon = fs::canonicalize(parent)
+                .map_err(|e| format!("canonicalize {}: {e}", parent.display()))?;
+            if !parent_canon.starts_with(&staging_canon) {
+                return Err(format!(
+                    "pull payload path escapes staging directory: '{}'",
+                    entry.path
+                ));
+            }
         }
         fs::write(&target, &entry.data)
             .map_err(|e| format!("write {}: {e}", target.display()))?;
@@ -405,5 +463,81 @@ mod tests {
         assert_eq!(fs::read_to_string(host.join("app.txt")).unwrap(), "host edit\n");
         assert!(!host.join("new.txt").exists());
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pull_refuses_to_write_through_a_symlinked_host_directory() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("burnbox-pull-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let host = base.join("host");
+        let guest = base.join("guest");
+        let outside = base.join("outside");
+        let backups = base.join("backups");
+        fs::create_dir_all(&host).unwrap();
+        fs::create_dir_all(&guest).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&backups).unwrap();
+        // A symlinked directory INSIDE the host repo pointing outside it.
+        symlink(&outside, host.join("lib")).unwrap();
+        // The sandbox "created" a file under lib/.
+        fs::create_dir_all(guest.join("lib")).unwrap();
+        fs::write(guest.join("lib").join("x.txt"), "escaped!").unwrap();
+        let baseline = hash_tree(&host).unwrap();
+        let err = pull_changes(&host, &guest, &baseline, None, true, &backups, "bb-sym")
+            .expect_err("pull must refuse to write through a symlinked host dir");
+        assert!(err.contains("symlink"), "{err}");
+        assert!(
+            !outside.join("x.txt").exists(),
+            "the pull must not create a file outside the host repo"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn extract_pull_payload_refuses_symlink_entries_and_tar_slip() {
+        use burnbox_core::util::{TarKind, TarWriter};
+        let base = std::env::temp_dir().join(format!("burnbox-extract-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let staging = base.join("staging");
+        fs::create_dir_all(&staging).unwrap();
+
+        let file = |path: &str, data: &[u8]| burnbox_core::util::TarEntry {
+            path: path.into(),
+            kind: TarKind::File,
+            data: data.to_vec(),
+            link_name: String::new(),
+            mode: 0o644,
+        };
+        // A regular file extracts fine.
+        let mut w = TarWriter::new();
+        w.add(&file("src/app.js", b"ok")).unwrap();
+        let names = extract_pull_payload(&w.finish(), &staging).unwrap();
+        assert_eq!(names, vec!["src/app.js".to_string()]);
+        assert_eq!(fs::read(staging.join("src/app.js")).unwrap(), b"ok");
+
+        // A symlink entry is refused, not written as a plain file.
+        let mut w = TarWriter::new();
+        w.add(&burnbox_core::util::TarEntry {
+            path: "link".into(),
+            kind: TarKind::Symlink,
+            data: vec![],
+            link_name: "/etc/passwd".into(),
+            mode: 0o777,
+        })
+        .unwrap();
+        let err = extract_pull_payload(&w.finish(), &staging)
+            .expect_err("a pull payload must never create a symlink");
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!staging.join("link").exists());
+
+        // A lexical traversal in the tar header is refused.
+        let mut w = TarWriter::new();
+        w.add(&file("../escape.txt", b"x")).unwrap();
+        let err = extract_pull_payload(&w.finish(), &staging).expect_err("traversal must fail");
+        assert!(err.contains("traversal") || err.contains("refusing"), "{err}");
+        assert!(!base.join("escape.txt").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }
