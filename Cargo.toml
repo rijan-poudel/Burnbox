@@ -35,7 +35,7 @@ burnbox-net = { path = "crates/burnbox-net" }
 burnbox-backend = { path = "crates/burnbox-backend" }
 
 [workspace.package]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/rijan-poudel/Burnbox"
