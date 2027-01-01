@@ -1,7 +1,7 @@
 class Burnbox < Formula
   desc "Zero-trust ephemeral sandboxes for untrusted repos and AI agents"
   homepage "https://github.com/rijan-poudel/Burnbox"
-  version "0.2.0"
+  version "0.2.1"
   license "MIT"
 
   # The url/sha256 sit at the top level (not inside on_macos) so that
@@ -10,7 +10,7 @@ class Burnbox < Formula
   # supported platform. Intel Macs and Linux use the release archives or
   # install.sh (see the homepage).
   url "https://github.com/rijan-poudel/Burnbox/releases/download/v#{version}/burnbox-darwin-arm64.tar.gz"
-  sha256 "f1a37e0685e82beaf3d488ca1453bbc25c13643de9a569405190b27050220595"
+  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
 
   depends_on :macos
   depends_on arch: :arm64
