@@ -10,7 +10,7 @@ class Burnbox < Formula
   # supported platform. Intel Macs and Linux use the release archives or
   # install.sh (see the homepage).
   url "https://github.com/rijan-poudel/Burnbox/releases/download/v#{version}/burnbox-darwin-arm64.tar.gz"
-  sha256 "0000000000000000000000000000000000000000000000000000000000000000"
+  sha256 "c23f76f5f285b66cea88ea1a8998f80c0e0c62ac2db5c5780ab4947156724501"
 
   depends_on :macos
   depends_on arch: :arm64
