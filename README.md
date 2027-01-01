@@ -443,15 +443,18 @@ burnbox run [target]                    Auto-route tier, audit, boot, auto-local
                                         Auto-detected from package.json when omitted.
   --env KEY=VAL                         Pass an explicit safe env var
   --timings                             Print a millisecond breakdown: audit, clone/claim,
-                                        boot/ready, sync_in, first_exec, burn
+                                        boot/ready, sync_in, first_exec, dependency_cache, burn
   --no-warm                             Skip the warm pool and cold-boot even if one is ready
+  --no-cache                            Bypass lockfile dependency archive reads and writes
 
-burnbox warm [--count 1] [--stop]       Keep up to N pre-booted, clean, zero-mount Linux clones
-                                        ready so `burnbox run` starts in well under a second.
+burnbox warm [--count 1] [--stop]       Keep pre-booted, clean, zero-mount Linux clones ready
+                                        so `burnbox run` starts in well under a second.
                                         --stop burns the whole pool.
 burnbox bench [--tier lite|linux] [--warm]
                                         Measure real cold vs warm latency per phase, plus the
                                         localhost proxy round-trip in ms
+burnbox redteam [--tier linux] [--json] Boot a disposable Linux VM and run the 7-check
+                                        isolation scorecard; JSON is CI-friendly
 
 burnbox setup [--tier linux|macos|all]  One-time host setup: brew install Tart + Softnet,
                                         set Softnet's SUID bit (sudo), clone the base image.
@@ -475,17 +478,52 @@ burnbox mcp [--max-sandboxes N] [--exec-timeout SECS]
 
 ---
 
-## Speed: warm pool, streaming port watch, `--timings` and `bench`
+## Isolation scorecard: `burnbox redteam`
+
+`burnbox redteam` boots a real, disposable Linux VM, runs seven checks inside
+that guest, and auto-burns it through the normal run cleanup guard. It prints a
+PASS/FAIL table and exits non-zero if any check fails or the burn cannot be
+verified. `--json` emits one machine-readable document for CI and bug reports.
+The checks cover host `/Users` invisibility, secret environment variables,
+metadata and LAN blocking, direct LAN access with proxies disabled, and
+read-only versus upload access to the npm registry.
+
+```sh
+burnbox redteam
+burnbox redteam --tier linux --json
+```
+
+The network checks use the same capability proxy as a normal run. A proxy
+denial is identified by Burnbox's response body, so an upstream 403 alone does
+not count as proof that Burnbox blocked the request. Mock mode is explicitly
+labeled as simulated and is intended for parser/lifecycle tests, not as a
+substitute for a real VM scorecard.
+
+---
+
+## Speed: warm pool, dependency cache, streaming port watch, `--timings` and `bench`
 
 Burnbox is built to feel instant on an Apple Silicon Mac without weakening a
 single isolation guarantee — no host `$HOME` mount, no secrets in a pooled
 sandbox, and every sandbox still auto-burns on exit.
 
 ```sh
-burnbox warm                          # pre-boot 1 clean, zero-mount Linux clone
-burnbox run . --timings               # claim it in ~0 ms, then print where the ms went
-burnbox bench --tier linux --warm     # measured cold vs warm latency, phase by phase
+burnbox warm
+burnbox run . --timings
+burnbox bench --tier linux --warm
 ```
+
+**Lockfile dependency cache.** For targets with `package-lock.json`,
+`pnpm-lock.yaml`, `yarn.lock`, or `Cargo.lock`, Burnbox can run the corresponding
+install/build inside the sandbox on a cache miss and store a verified archive of
+`node_modules` or `target` under `~/.burnbox/cache/<hash>/`. The key includes the
+exact lockfile hash, package manager, tier, host platform, and sanitized source archive hash.
+Later identical inputs restore the archive instead of repeating the install or
+build. Archives are hash- and metadata-verified, normalized to regular files and
+directories, and rejected if they contain traversal, absolute paths, symlinks,
+or paths outside the dependency root. Cache failures fall back to the normal
+run; `--no-cache` disables both cache reads and writes (and therefore the
+automatic install/build).
 
 **Warm VM pool (`burnbox warm`).** One clean, offline-capable Linux clone
 (`burnbox-warm-<id>`) is kept booted and empty in the background. It has never
@@ -506,8 +544,9 @@ proxy uses a blocking accept with a self-connect wake, so an idle first request
 costs sub-millisecond latency instead of a poll tick.
 
 **`--timings`.** Prints exact milliseconds for `audit`, `clone/claim`,
-`boot/ready`, `sync_in`, `first_exec`, `burn`, `total`, and the path taken
-(`cold` or `warm <pool-id> (claimed in <ms>ms)`).
+`boot/ready`, `sync_in`, `first_exec`, `dependency_cache`, `burn`, `total`, and
+the path taken (`cold` or `warm <pool-id> (claimed in <ms>ms)`). Interactive
+runs measure the guest launch/spawn as `first_exec` too.
 
 **`burnbox bench [--tier lite|linux] [--warm]`** runs the same lifecycle and
 reports the measured milliseconds per phase for the cold path (and the warm path

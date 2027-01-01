@@ -20,6 +20,7 @@ pub enum Command {
     McpHelp,
     Warm(WarmArgs),
     Bench(BenchArgs),
+    Redteam(RedteamArgs),
     Help,
 }
 
@@ -52,6 +53,8 @@ pub struct RunArgs {
     pub timings: bool,
     /// Never claim a warm sandbox (always cold-boot).
     pub no_warm: bool,
+    /// Bypass the lockfile dependency archive cache (including writes).
+    pub no_cache: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -135,6 +138,14 @@ pub struct BenchArgs {
     pub warm: bool,
 }
 
+/// `burnbox redteam [--tier linux] [--json]`: run the live isolation
+/// scorecard in a disposable Linux sandbox.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RedteamArgs {
+    pub tier: Option<Tier>,
+    pub json: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BurnArgs {
     pub run_id: Option<String>,
@@ -178,6 +189,8 @@ USAGE:
     burnbox warm [--count N] [--stop]   Keep N pre-booted, clean, secret-free Linux clones ready
                                         so `burnbox run` claims one in under a second
     burnbox bench [--tier lite|linux]   Measured cold vs warm latency and proxy round-trip
+    burnbox redteam [--tier linux] [--json]
+                                        Boot a disposable VM and run 7 live isolation checks
     burnbox help | --help | --version
 
 RUN OPTIONS:
@@ -203,8 +216,9 @@ RUN OPTIONS:
     --expose-lan                        Bind port proxies on 0.0.0.0 (default: 127.0.0.1 only)
     --fast                              Prefer Tier 1 lite for a single script
     --timings                           Print per-phase milliseconds: audit, claim/boot,
-                                        sync_in, first_exec, burn
+                                        sync_in, first_exec, dependency_cache, burn
     --no-warm                           Never claim a warm sandbox (always cold-boot)
+    --no-cache                          Bypass lockfile dependency archive reads and writes
 
 MCP SERVER (`burnbox mcp`) — JSON-RPC 2.0 over stdio, newline-delimited:
     tools: audit, run, diff, pull, ports, ls, burn
@@ -224,6 +238,12 @@ WARM POOL (`burnbox warm`) — pre-booted Linux clones claimed by `burnbox run`:
 BENCH (`burnbox bench`) — measured, not estimated:
     --tier lite|linux                   Tier to measure (default: lite on Linux, linux on macOS)
     --warm                              Claim an existing warm VM instead of building one
+
+DEPENDENCY CACHE — lockfile-keyed, verified archives:
+    package-lock.json, pnpm-lock.yaml, yarn.lock, Cargo.lock
+    Archives live under ~/.burnbox/cache/<hash>/ and are restored only when
+    lockfile, package manager, tier/platform and sanitized source hashes match.
+    Use --no-cache to bypass cache reads, writes and automatic install/build.
 ";
 
 fn needs_value(flag: &str, args: &[String], i: &mut usize) -> Result<String, String> {
@@ -275,6 +295,13 @@ pub fn parse(argv: &[String]) -> Result<Command, String> {
         "gc" | "reap" => parse_gc(rest).map(Command::Gc),
         "warm" => parse_warm(rest).map(Command::Warm),
         "bench" => parse_bench(rest).map(Command::Bench),
+        "redteam" => {
+            if rest.iter().any(|a| a == "--help" || a == "-h") {
+                Ok(Command::Help)
+            } else {
+                parse_redteam(rest).map(Command::Redteam)
+            }
+        }
         "mcp" => {
             if rest.iter().any(|a| a == "--help" || a == "-h") {
                 Ok(Command::McpHelp)
@@ -346,6 +373,8 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
             "--no-fast" => out.fast = false,
             "--timings" => out.timings = true,
             "--no-warm" => out.no_warm = true,
+            "--no-cache" => out.no_cache = true,
+            "--cache" => out.no_cache = false,
             "--danger-mount-rw" | "--mount-rw" => {
                 return Err(
                     "--danger-mount-rw is refused: Burnbox never mounts host directories — \
@@ -586,6 +615,46 @@ fn parse_warm(args: &[String]) -> Result<WarmArgs, String> {
     Ok(out)
 }
 
+fn parse_redteam(args: &[String]) -> Result<RedteamArgs, String> {
+    let mut out = RedteamArgs::default();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        let (flag, inline_value) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (arg, None),
+        };
+        let mut take = |flag: &str| -> Result<String, String> {
+            if let Some(v) = inline_value.clone() {
+                Ok(v)
+            } else {
+                needs_value(flag, args, &mut i)
+            }
+        };
+        match flag {
+            "--tier" => {
+                let value = take("--tier")?;
+                let tier = if value.eq_ignore_ascii_case("auto") {
+                    Tier::Linux
+                } else {
+                    value.parse::<Tier>()?
+                };
+                if tier != Tier::Linux {
+                    return Err("redteam currently supports --tier linux only".into());
+                }
+                out.tier = Some(tier);
+            }
+            "--json" => out.json = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown redteam option '{other}'"));
+            }
+            other => return Err(format!("unexpected redteam argument '{other}'")),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
 fn parse_bench(args: &[String]) -> Result<BenchArgs, String> {
     let mut out = BenchArgs::default();
     let mut i = 0;
@@ -813,6 +882,28 @@ mod tests {
         };
         assert!(!r.timings);
         assert!(!r.no_warm);
+        assert!(!r.no_cache);
+        let Command::Run(r) = parse(&v(&["run", ".", "--no-cache"])).unwrap() else {
+            panic!("expected run");
+        };
+        assert!(r.no_cache);
+    }
+
+    #[test]
+    fn parses_redteam_tier_json_and_rejects_other_tiers() {
+        let Command::Redteam(r) = parse(&v(&["redteam"])).unwrap() else {
+            panic!("expected redteam");
+        };
+        assert_eq!(r.tier, None);
+        assert!(!r.json);
+        let Command::Redteam(r) = parse(&v(&["redteam", "--tier", "linux", "--json"])).unwrap() else {
+            panic!("expected redteam");
+        };
+        assert_eq!(r.tier, Some(Tier::Linux));
+        assert!(r.json);
+        assert!(parse(&v(&["redteam", "--tier", "lite"])).is_err());
+        assert!(parse(&v(&["redteam", "--bogus"])).is_err());
+        assert!(matches!(parse(&v(&["redteam", "--help"])).unwrap(), Command::Help));
     }
 
     #[test]
@@ -820,6 +911,8 @@ mod tests {
         for needle in [
             "burnbox warm",
             "burnbox bench",
+            "burnbox redteam",
+            "--no-cache",
             "--timings",
             "--no-warm",
             "WARM POOL",

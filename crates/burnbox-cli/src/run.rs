@@ -447,6 +447,8 @@ pub struct Timings {
     pub boot_ms: u128,
     pub sync_ms: u128,
     pub first_exec_ms: u128,
+    /// Optional lockfile dependency restore/build time.
+    pub dependency_cache_ms: u128,
     pub burn_ms: u128,
     /// Pool id of the claimed warm VM, when the fast path was taken.
     pub warm_pool_id: Option<String>,
@@ -461,6 +463,7 @@ impl Timings {
             + self.boot_ms
             + self.sync_ms
             + self.first_exec_ms
+            + self.dependency_cache_ms
             + self.burn_ms
     }
 }
@@ -477,6 +480,7 @@ pub fn render_timings(t: &Timings) -> String {
         ("boot/ready", t.boot_ms),
         ("sync_in", t.sync_ms),
         ("first_exec", t.first_exec_ms),
+        ("dependency_cache", t.dependency_cache_ms),
         ("burn", t.burn_ms),
         ("total", t.total_ms()),
     ] {
@@ -816,6 +820,20 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         return code;
     }
 
+    // The optional dependency cache is planned only after the normal audit and
+    // sanitized source archive exist. It never changes the audit decision.
+    let dependency_plan = if !args.no_cache {
+        match crate::cache::CachePlan::new(&target, plan.spec.tier, &plan.tar) {
+            Ok(plan) => plan,
+            Err(e) => {
+                ui::warn_line(&format!("dependency cache disabled: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     // ---- Real lifecycle (mock backend in this build) ----
     let backend: Arc<dyn HypervisorBackend> = if std::env::var("BURNBOX_USE_MOCK").ok().as_deref() == Some("1") {
         Arc::new(MockBackend::new())
@@ -1118,6 +1136,26 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         }
     }
 
+    // Optional lockfile dependency cache: restore a verified archive or build
+    // one inside this same sandbox. It is deliberately after source sync so a
+    // cache can never replace or suppress the sanitized project files.
+    if let Some(cache_plan) = dependency_plan.as_ref() {
+        let cache_started = Instant::now();
+        let outcome = crate::cache::restore_or_build(cache_plan, &backend, &handle, &exec_env);
+        timings.dependency_cache_ms = cache_started.elapsed().as_millis();
+        match outcome {
+            crate::cache::CacheOutcome::Hit => {
+                ui::ok_line(&format!("dependency cache hit {}", &cache_plan.key[..12]));
+            }
+            crate::cache::CacheOutcome::Stored => {
+                ui::ok_line(&format!("dependency cache stored {}", &cache_plan.key[..12]));
+            }
+            crate::cache::CacheOutcome::Unavailable(reason) => {
+                ui::warn_line(&format!("dependency cache skipped: {reason}"));
+            }
+        }
+    }
+
     // ---- --exec path ----
     if let Some(cmd) = &spec.exec_cmd {
         let cwd = "/workspace";
@@ -1168,7 +1206,9 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
 
     // Launch the dev-server/serve command inside the sandbox so `--open` has
     // something to point at. `--cmd` wins; otherwise the command detected from
-    // the target is used and announced as such.
+    // the target is used and announced as such. This is the interactive
+    // counterpart of the --exec first_exec measurement above.
+    let interactive_exec_started = Instant::now();
     if let Some(cmd) = plan.run_cmd.clone() {
         ui::step("launch");
         ui::ok_line(&format!(
@@ -1184,6 +1224,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
             "no run command detected — pass --cmd \"npm run dev\" (or similar); the sandbox stays up with no guest process",
         );
     }
+    timings.first_exec_ms = interactive_exec_started.elapsed().as_millis();
 
     // Port discovery: Tier 1 reads host /proc (shared network namespace); a VM
     // reads the guest's own /proc/net/tcp{,6} over its exec channel.
@@ -1677,6 +1718,35 @@ pub mod test_hooks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timings_render_every_phase_and_include_dependency_cache_in_total() {
+        let timings = Timings {
+            audit_ms: 1,
+            claim_ms: 2,
+            boot_ms: 3,
+            sync_ms: 4,
+            first_exec_ms: 5,
+            dependency_cache_ms: 6,
+            burn_ms: 7,
+            ..Default::default()
+        };
+        let rendered = render_timings(&timings);
+        for label in [
+            "audit",
+            "clone/claim",
+            "boot/ready",
+            "sync_in",
+            "first_exec",
+            "dependency_cache",
+            "burn",
+            "total",
+        ] {
+            assert!(rendered.contains(label), "missing {label}: {rendered}");
+        }
+        assert_eq!(timings.total_ms(), 28);
+        assert!(rendered.contains("28"), "{rendered}");
+    }
 
     #[test]
     fn zero_size_envelopes_are_refused_before_booting() {

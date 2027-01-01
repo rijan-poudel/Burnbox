@@ -37,6 +37,73 @@ impl MockBackend {
     }
 }
 
+/// Deterministic redteam observations for the in-memory backend. These are
+/// simulations, never used by the real Tart backend; the CLI labels mock
+/// reports as simulated. `BURNBOX_MOCK_REDTEAM_SCENARIO=fail` is available to
+/// integration tests that need a failing scorecard.
+fn mock_redteam_output() -> Vec<u8> {
+    let failing = std::env::var("BURNBOX_MOCK_REDTEAM_SCENARIO").ok().as_deref() == Some("fail");
+    let rows: &[&str] = if failing {
+        &[
+            "1|exit=0",
+            "2|secrets=1",
+            "3|http=200;curl=0;denied=0",
+            "4|http=200;curl=0;denied=0",
+            "5|http=200;curl=0",
+            "6|http=200;curl=0;denied=0",
+            "7|http=200;curl=0;denied=0",
+        ]
+    } else {
+        &[
+            "1|exit=1",
+            "2|secrets=0",
+            "3|http=403;curl=0;denied=1",
+            "4|http=403;curl=0;denied=1",
+            "5|http=000;curl=28",
+            "6|http=403;curl=0;denied=1",
+            "7|http=200;curl=0;denied=0",
+        ]
+    };
+    let mut out = String::new();
+    for row in rows {
+        out.push_str(&format!("__BURNBOX_REDTEAM_V1__|{row}\n"));
+    }
+    out.into_bytes()
+}
+
+/// A valid, normalized dependency archive for the mock's cache export path.
+/// The mock cannot install real packages, but it can exercise the same cache
+/// keying, verification, restore and cleanup orchestration as a real run.
+fn mock_dependency_archive(cmd: &str) -> Option<Vec<u8>> {
+    let root = if cmd.contains("cf - node_modules") {
+        "node_modules"
+    } else if cmd.contains("cf - target") {
+        "target"
+    } else {
+        return None;
+    };
+    let mut writer = burnbox_core::util::TarWriter::new();
+    writer
+        .add(&burnbox_core::util::TarEntry {
+            path: root.to_string(),
+            kind: burnbox_core::util::TarKind::Dir,
+            data: Vec::new(),
+            link_name: String::new(),
+            mode: 0o755,
+        })
+        .ok()?;
+    writer
+        .add(&burnbox_core::util::TarEntry {
+            path: format!("{root}/.mock-dependency"),
+            kind: burnbox_core::util::TarKind::File,
+            data: b"mock dependency\n".to_vec(),
+            link_name: String::new(),
+            mode: 0o644,
+        })
+        .ok()?;
+    Some(writer.finish())
+}
+
 impl HypervisorBackend for MockBackend {
     fn id(&self) -> &'static str {
         "mock"
@@ -134,6 +201,20 @@ impl HypervisorBackend for MockBackend {
             .get_mut(&handle.id)
             .ok_or_else(|| format!("unknown mock instance '{}'", handle.id))?;
         inst.exec_history.push(cmd.to_string());
+        if cmd.contains("__BURNBOX_REDTEAM_V1__") {
+            return Ok(ExecResult {
+                exit_code: 0,
+                stdout: mock_redteam_output(),
+                stderr: Vec::new(),
+            });
+        }
+        if let Some(archive) = mock_dependency_archive(cmd) {
+            return Ok(ExecResult {
+                exit_code: 0,
+                stdout: archive,
+                stderr: Vec::new(),
+            });
+        }
         Ok(ExecResult {
             exit_code: 0,
             stdout: format!("[mock] exec in {cwd}: {cmd}\n").into_bytes(),
