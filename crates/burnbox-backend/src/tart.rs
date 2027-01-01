@@ -35,6 +35,34 @@ pub fn is_protected_base(name: &str, config: &Config) -> bool {
         || name.starts_with("burnbox-base-")
 }
 
+/// Stops and deletes exactly one Tart VM, without ever deleting a base image.
+/// Missing VMs are idempotent; other failures are returned so the caller can
+/// retain its manifest and retry later.
+pub fn stop_and_delete_vm(vm: &str, config: &Config) -> Result<(), String> {
+    if is_protected_base(vm, config) {
+        return Err(format!("refusing to delete protected base image '{vm}'"));
+    }
+    if !find_in_path("tart") {
+        return Err(format!("tart not on PATH: cannot stop/delete '{vm}' yet"));
+    }
+    // Stop is best-effort: a VM that is already stopped still needs delete.
+    let _ = run_cmd("tart", &["stop", vm], None);
+    match run_cmd("tart", &["delete", vm], None) {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let lower = e.to_ascii_lowercase();
+            if lower.contains("not found")
+                || lower.contains("does not exist")
+                || lower.contains("no such")
+            {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
 fn run_cmd(program: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
     let mut cmd = Command::new(program);
     cmd.args(args)
@@ -538,6 +566,7 @@ impl HypervisorBackend for TartBackend {
             // to be able to get root (SUID or passwordless sudo) or it cannot
             // create its vmnet interface at all.
             egress_filter: cfg!(target_os = "macos") && softnet_ready(),
+            offline_filter: cfg!(target_os = "macos") && softnet_ready(),
         }
     }
 
@@ -1134,6 +1163,7 @@ mod tests {
             id: "bb-test".into(),
             target: ".".into(),
             tier,
+            backend: burnbox_core::types::BackendSelection::Auto,
             profile: Profile::Web,
             net_mode: NetMode::None,
             allow_domains: vec![],

@@ -591,20 +591,27 @@ pub fn burn_outcome(args: &cli::BurnArgs) -> BurnOutcome {
                 return out;
             }
         };
-        if m.tier.backend_id() == "tart" && m.backend == "tart" {
-            let vm = m.vm_name();
-            if burnbox_backend::is_protected_base(&vm, &Config::builtin()) {
-                out.warnings
-                    .push(format!("refusing to delete protected base image '{vm}'"));
-                out.rc = 1;
-                continue;
+        match m.backend.as_str() {
+            "mock" | "seatbelt" => {}
+            "tart" | "container" => {
+                let vm = m.vm_name();
+                // Keep the manifest when the recorded driver cannot finish the
+                // delete; reporting "burned" while a VM remains is a lie.
+                if let Err(e) = burnbox_backend::stop_and_delete_named(
+                    &m.backend,
+                    &vm,
+                    &Config::builtin(),
+                ) {
+                    out.warnings.push(format!("{vm}: {e} (manifest kept for retry)"));
+                    out.rc = 1;
+                    continue;
+                }
             }
-            // If tart is missing or the delete fails, keep the manifest: it is
-            // the only record of which VM still exists, so a later
-            // `burnbox burn` / `burnbox gc` (with tart present) can finish the
-            // job. Reporting "burned" for a VM that is still running is a lie.
-            if let Err(e) = warm::stop_and_delete_vm(&vm) {
-                out.warnings.push(format!("{vm}: {e} (manifest kept for retry)"));
+            other => {
+                out.warnings.push(format!(
+                    "unknown sandbox backend '{other}' for {}; manifest kept",
+                    m.id
+                ));
                 out.rc = 1;
                 continue;
             }

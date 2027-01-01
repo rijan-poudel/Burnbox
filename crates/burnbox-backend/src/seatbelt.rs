@@ -247,6 +247,7 @@ impl HypervisorBackend for SeatbeltBackend {
             // bwrap adds --unshare-all (no NIC at all). Either way the sandbox
             // cannot bypass the egress boundary.
             egress_filter: true,
+            offline_filter: true,
         }
     }
 

@@ -135,24 +135,31 @@ pub fn reap(include_kept: bool) -> Result<ReapReport, String> {
         // by the recorded name (a claimed warm VM keeps `burnbox-warm-<hex>`),
         // never a base image. If tart is missing or the stop/delete fails, the
         // manifest is RETAINED so a later `burnbox gc` (with tart) can retry.
-        if m.backend == "tart" {
-            let vm = m.vm_name();
-            if burnbox_backend::is_protected_base(&vm, &burnbox_core::Config::builtin()) {
-                report
-                    .errors
-                    .push(format!("refusing to delete protected base image '{vm}'"));
+        match m.backend.as_str() {
+            "mock" | "seatbelt" => {}
+            "tart" | "container" => {
+                let vm = m.vm_name();
+                if let Err(e) = burnbox_backend::stop_and_delete_named(
+                    &m.backend,
+                    &vm,
+                    &burnbox_core::Config::builtin(),
+                ) {
+                    // Already-gone VMs are idempotent; all other failures keep
+                    // the manifest so a later gc can retry.
+                    if !crate::warm::vm_already_gone(&e) {
+                        report.errors.push(format!("{vm}: {e}"));
+                        report.skipped_unreaped.push(m.id.clone());
+                        continue;
+                    }
+                }
+            }
+            other => {
+                report.errors.push(format!(
+                    "unknown sandbox backend '{other}' for {}; manifest kept",
+                    m.id
+                ));
                 report.skipped_unreaped.push(m.id.clone());
                 continue;
-            }
-            if let Err(e) = crate::warm::stop_and_delete_vm(&vm) {
-                // A VM that is already gone is not an error worth failing gc
-                // over; anything else (tart missing, a refused delete) keeps
-                // the manifest so a later gc retries instead of leaking it.
-                if !crate::warm::vm_already_gone(&e) {
-                    report.errors.push(format!("{vm}: {e}"));
-                    report.skipped_unreaped.push(m.id.clone());
-                    continue;
-                }
             }
         }
         // Remove its runtime directory if it is under state/runs.

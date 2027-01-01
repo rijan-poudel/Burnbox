@@ -7,9 +7,9 @@ use crate::ui;
 use crate::warm;
 use crate::workdirs;
 use burnbox_backend::traits::{GuestTransport, HypervisorBackend, InstanceHandle};
-use burnbox_backend::{backend_for, MockBackend};
+use burnbox_backend::{select_backend, MockBackend};
 use burnbox_core::types::{
-    AuditReport, NetMode, Profile, RunManifest, RunStatus, SandboxSpec, Tier,
+    AuditReport, BackendSelection, NetMode, Profile, RunManifest, RunStatus, SandboxSpec, Tier,
 };
 use burnbox_core::util::{now_iso8601, parse_size};
 use burnbox_core::{build_spec, resolve_route, Config};
@@ -158,6 +158,9 @@ struct Plan {
     audit: AuditReport,
     decision_signals: Vec<String>,
     backend_id: &'static str,
+    backend: Arc<dyn HypervisorBackend>,
+    selection: BackendSelection,
+    selection_reason: String,
     prereq_hints: Vec<String>,
     /// Command launched for an interactive run (explicit `--cmd`, else detected
     /// from the target). `None` -> the sandbox stays up with no guest process.
@@ -190,6 +193,7 @@ fn build_plan(
     env_extra: &[(String, String)],
     exec_cmd: Option<String>,
     cmd: Option<String>,
+    backend_selection: BackendSelection,
 ) -> Result<Plan, String> {
     let config = Config::load().unwrap_or_else(|e| {
         ui::warn_line(&format!("config.toml invalid ({e}); using built-in defaults"));
@@ -238,13 +242,35 @@ fn build_plan(
     }
     let (allowed, blocked) = filter_env(host_env_pairs(), &spec.env);
     spec.env = allowed;
+    spec.backend = backend_selection;
+    // A long-running web command needs localhost forwarding.  Automatic
+    // selection therefore keeps Tart+Softnet; an explicit offline container
+    // request is rejected below rather than silently changing engine.
+    let forwarding_requested = spec.open_browser
+        || !spec.ports.is_empty()
+        || (spec.exec_cmd.is_none()
+            && (cmd.is_some() || burnbox_core::router::detect_run_command(target).is_some()));
+    let choice = select_backend(&spec, &config, !forwarding_requested)?;
+    let mut backend = choice.backend;
+    let mut selection_reason = choice.reason;
+    if backend.id() == "container" && forwarding_requested {
+        return Err(
+            "Apple container offline mode cannot provide --open or port forwarding; use --backend tart, or use --exec for a one-shot command"
+                .into(),
+        );
+    }
+    if std::env::var("BURNBOX_USE_MOCK").ok().as_deref() == Some("1") {
+        backend = Arc::new(MockBackend::new());
+        selection_reason = format!("mock override ({selection_reason})");
+    }
+    if backend.id() == "container" && spec.exec_cmd.is_none() && !spec.dry_run {
+        return Err(
+            "Apple container offline runs require --exec 'CMD'; interactive port forwarding is only available with --backend tart"
+                .into(),
+        );
+    }
     let (tar, sanitize) =
         sanitize_to_tar(target, SanitizeOptions { include_deps })?;
-    let backend: Arc<dyn HypervisorBackend> = if std::env::var("BURNBOX_USE_MOCK").ok().as_deref() == Some("1") {
-        Arc::new(MockBackend::new())
-    } else {
-        backend_for(spec.tier)
-    };
     let prereqs = backend.check_prereqs(&spec, &config);
     let backend_id = backend.id();
     let audit = evaluate(&spec, &sanitize, &backend.caps(), &prereqs, &blocked, backend_id);
@@ -262,6 +288,9 @@ fn build_plan(
         audit,
         decision_signals: decision.signals,
         backend_id,
+        backend: Arc::clone(&backend),
+        selection: backend_selection,
+        selection_reason,
         prereq_hints,
         run_cmd,
         run_cmd_detected,
@@ -292,7 +321,13 @@ fn render_plan(plan: &Plan) -> String {
         "  envelope: {} vCPU / {} RAM / {} disk / host bind {}",
         spec.max_cpus, spec.max_mem, spec.max_disk, spec.host_bind
     );
-    let _ = writeln!(buf, "  backend: backend={}", plan.backend_id);
+    let _ = writeln!(
+        buf,
+        "  backend: {} ({}; requested={})",
+        plan.backend_id,
+        plan.selection_reason,
+        plan.selection.as_str()
+    );
     let _ = writeln!(
         buf,
         "  sync: {} files, {} bytes in sanitized tar",
@@ -349,8 +384,23 @@ fn watch_mode_label(backend_id: &str, poll_interval_ms: u64) -> String {
             "one persistent `tart exec` stream, a /proc/net/tcp snapshot every {}ms",
             burnbox_net::portwatch::STREAM_INTERVAL_MS
         )
+    } else if backend_id == "container" {
+        format!(
+            "one persistent `container exec` stream, a /proc/net/tcp snapshot every {}ms",
+            burnbox_net::portwatch::STREAM_INTERVAL_MS
+        )
     } else {
         format!("poll every {poll_interval_ms}ms")
+    }
+}
+
+/// Describes the start phase without promising a proxy that an offline run
+/// never starts. This is shared by terminal and MCP dry-run rendering.
+fn start_step_description(net: NetMode) -> String {
+    if net == NetMode::None {
+        "no egress proxy (offline), net=none".to_string()
+    } else {
+        format!("egress proxy, per-run token auth, net={net}")
     }
 }
 
@@ -428,6 +478,7 @@ pub fn audit_capture(args: &AuditArgs) -> Result<AuditOutcome, String> {
         &[],
         None,
         None,
+        args.backend,
     )?;
     Ok(AuditOutcome {
         text: render_plan(&plan),
@@ -638,27 +689,293 @@ fn try_open_browser(url: &str) {
     let _ = std::process::Command::new(prog).args(args).spawn();
 }
 
+fn archive_cstr(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+fn archive_octal(bytes: &[u8]) -> Result<usize, String> {
+    let text = archive_cstr(bytes);
+    let text = text.trim_matches(|c: char| c == ' ' || c == '\0');
+    if text.is_empty() {
+        return Ok(0);
+    }
+    usize::from_str_radix(text, 8).map_err(|_| format!("invalid tar octal field '{text}'"))
+}
+
+/// Apple exports a root filesystem, not just `/workspace`. Normalize its
+/// absolute/relative spellings without ever allowing a traversal path through.
+fn normalize_export_path(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('\\') {
+        return Err(format!("unsafe path in container export: '{raw}'"));
+    }
+    let mut path = raw;
+    while let Some(rest) = path.strip_prefix('/') {
+        path = rest;
+    }
+    while let Some(rest) = path.strip_prefix("./") {
+        path = rest;
+    }
+    if path.is_empty() {
+        return Ok(".".to_string());
+    }
+    if path.split('/').any(|part| part == "..") {
+        return Err(format!("path traversal in container export: '{raw}'"));
+    }
+    Ok(path.to_string())
+}
+
+fn export_workspace_relative(path: &str) -> Result<Option<String>, String> {
+    let path = normalize_export_path(path)?;
+    if path == "workspace" {
+        return Ok(None);
+    }
+    let Some(relative) = path.strip_prefix("workspace/") else {
+        return Ok(None);
+    };
+    if relative.is_empty() {
+        return Ok(None);
+    }
+    if relative.contains('\\')
+        || relative.contains('\0')
+        || relative.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+        || !burnbox_core::util::is_safe_relative(Path::new(relative))
+    {
+        return Err(format!("unsafe workspace path in container export: '{path}'"));
+    }
+    Ok(Some(relative.to_string()))
+}
+
+#[derive(Default)]
+struct ExportOverrides {
+    path: Option<String>,
+    size: Option<usize>,
+    long_name: Option<String>,
+}
+
+/// Parses POSIX PAX records. Record lengths count bytes, including the length
+/// digits, space, key/value, and trailing newline.
+fn parse_pax_records(data: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let mut records = Vec::new();
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let space = data[offset..]
+            .iter()
+            .position(|b| *b == b' ')
+            .map(|relative| offset + relative)
+            .ok_or("malformed PAX record: missing length separator")?;
+        let length_text = std::str::from_utf8(&data[offset..space])
+            .map_err(|_| "non-UTF-8 PAX record length".to_string())?;
+        let length: usize = length_text
+            .parse()
+            .map_err(|_| format!("invalid PAX record length '{length_text}'"))?;
+        let end = offset
+            .checked_add(length)
+            .ok_or("PAX record length overflow")?;
+        if length == 0
+            || end > data.len()
+            || space + 1 >= end
+            || data[end - 1] != b'\n'
+        {
+            return Err("malformed or truncated PAX record".to_string());
+        }
+        let record = &data[space + 1..end - 1];
+        let equals = record
+            .iter()
+            .position(|b| *b == b'=')
+            .ok_or("malformed PAX record: missing '='")?;
+        let key = std::str::from_utf8(&record[..equals])
+            .map_err(|_| "non-UTF-8 PAX key".to_string())?;
+        let value = std::str::from_utf8(&record[equals + 1..])
+            .map_err(|_| "non-UTF-8 PAX value".to_string())?;
+        records.push((key.to_string(), value.to_string()));
+        offset = end;
+    }
+    Ok(records)
+}
+
+fn apply_pax_records(
+    records: Vec<(String, String)>,
+    overrides: &mut ExportOverrides,
+    global: bool,
+) -> Result<(), String> {
+    for (key, value) in records {
+        match (global, key.as_str()) {
+            (false, "path") => overrides.path = Some(value),
+            (false, "size") => {
+                overrides.size = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("invalid PAX size '{value}'"))?,
+                );
+            }
+            // A global path/size would make the meaning of every following
+            // header ambiguous. Refuse it rather than risking a workspace escape.
+            (true, "path" | "linkpath" | "size") => {
+                return Err(format!("unsupported global PAX attribute '{key}'"));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn gnu_long_name(data: &[u8]) -> Result<String, String> {
+    let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+    let name = std::str::from_utf8(&data[..end])
+        .map_err(|_| "non-UTF-8 GNU long name".to_string())?;
+    if name.is_empty() {
+        return Err("empty GNU long name".to_string());
+    }
+    Ok(name.to_string())
+}
+
+fn tar_next_offset(data_start: usize, size: usize, archive_len: usize) -> Result<usize, String> {
+    let padded = size
+        .checked_add(511)
+        .ok_or("container export size overflow")?
+        / 512
+        * 512;
+    let next = data_start
+        .checked_add(padded)
+        .ok_or("container export offset overflow")?;
+    if next > archive_len {
+        return Err("truncated tar payload or padding".to_string());
+    }
+    Ok(next)
+}
+
+/// Reads regular files below `/workspace` from Apple's rootfs tar. PAX and GNU
+/// long-name records are interpreted only for the following real header;
+/// entries outside the workspace are skipped, while workspace links, device
+/// nodes, traversal, and malformed archives fail closed.
+fn container_workspace_files(archive: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut files = Vec::new();
+    let mut overrides = ExportOverrides::default();
+    let mut offset = 0usize;
+    while offset + 512 <= archive.len() {
+        let header = &archive[offset..offset + 512];
+        if header.iter().all(|b| *b == 0) {
+            break;
+        }
+        let stored_sum = archive_octal(&header[148..156])? as u64;
+        let mut check = header.to_vec();
+        check[148..156].fill(b' ');
+        let computed_sum: u64 = check.iter().map(|b| *b as u64).sum();
+        if stored_sum != computed_sum {
+            return Err("corrupt tar header in container export".to_string());
+        }
+        let header_size = archive_octal(&header[124..136])?;
+        let data_start = offset
+            .checked_add(512)
+            .ok_or("container export offset overflow")?;
+        let header_data_end = data_start
+            .checked_add(header_size)
+            .ok_or("container export size overflow")?;
+        if header_data_end > archive.len() {
+            return Err("truncated tar header payload".to_string());
+        }
+        let kind = header[156];
+        if matches!(kind, b'x' | b'g' | b'L' | b'K') {
+            let payload = &archive[data_start..header_data_end];
+            match kind {
+                b'x' => {
+                    let records = parse_pax_records(payload)?;
+                    apply_pax_records(records, &mut overrides, false)?;
+                }
+                b'g' => {
+                    let records = parse_pax_records(payload)?;
+                    apply_pax_records(records, &mut overrides, true)?;
+                }
+                b'L' => overrides.long_name = Some(gnu_long_name(payload)?),
+                // A long link target is irrelevant to regular files and is
+                // rejected if the following real entry is a workspace link.
+                b'K' => {}
+                _ => unreachable!(),
+            }
+            offset = tar_next_offset(data_start, header_size, archive.len())?;
+            continue;
+        }
+
+        let name = archive_cstr(&header[..100]);
+        let prefix = archive_cstr(&header[345..500]);
+        let header_path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let raw_path = overrides
+            .path
+            .clone()
+            .or_else(|| overrides.long_name.clone())
+            .unwrap_or(header_path);
+        let size = overrides.size.unwrap_or(header_size);
+        let data_end = data_start
+            .checked_add(size)
+            .ok_or("container export size overflow")?;
+        if data_end > archive.len() {
+            return Err(format!("truncated tar payload for '{raw_path}'"));
+        }
+        let normalized = normalize_export_path(&raw_path)?;
+        let relative = export_workspace_relative(&normalized)?;
+        let in_workspace = normalized == "workspace" || normalized.starts_with("workspace/");
+        if in_workspace {
+            match kind {
+                b'0' | 0 => {
+                    let relative = relative.ok_or_else(|| {
+                        format!("container export workspace entry is not a file: '{raw_path}'")
+                    })?;
+                    files.push((relative, archive[data_start..data_end].to_vec()));
+                }
+                b'5' => {}
+                b'1' | b'2' => {
+                    return Err(format!(
+                        "refusing link entry '{raw_path}' in container workspace export"
+                    ))
+                }
+                other => {
+                    return Err(format!(
+                        "unsupported tar type '{}' for workspace entry '{raw_path}'",
+                        other as char
+                    ))
+                }
+            }
+        }
+        offset = tar_next_offset(data_start, size, archive.len())?;
+        overrides = ExportOverrides::default();
+    }
+    if offset < archive.len() && !archive[offset..].iter().all(|b| *b == 0) {
+        return Err("trailing garbage in container export".to_string());
+    }
+    Ok(files)
+}
+
 fn fetch_guest_archive(
     backend: &Arc<dyn HypervisorBackend>,
     handle: &burnbox_backend::traits::InstanceHandle,
     mirror: &std::path::Path,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
-    // Preferred real-host path: ask the guest to produce a tar of /workspace
-    // (the Tart driver pipes tar over `tart exec`).
-    if handle.backend == "tart" {
-        // cwd "/workspace" makes the tart driver `cd "$WS"` (the workspace root
-        // chosen at sync time: `/workspace` or `$HOME/workspace` on macOS guests).
-        let out = backend.exec(handle, "tar cf - . 2>/dev/null", &[], "/workspace")?;
-        if out.exit_code == 0 && !out.stdout.is_empty() {
-            let entries = burnbox_core::util::read_tar(&out.stdout)?;
-            let mut files = Vec::new();
-            for e in entries {
-                if e.kind == burnbox_core::util::TarKind::File {
-                    files.push((e.path, e.data));
-                }
-            }
-            return Ok(files);
+    if burnbox_backend::is_vm_backend(handle.backend.as_str()) {
+        let archive_path = mirror.with_extension("guest-export.tar");
+        if let Some(parent) = archive_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
+        let result = (|| {
+            backend.export_archive(handle, &archive_path)?;
+            let archive = std::fs::read(&archive_path)
+                .map_err(|e| format!("read guest archive {}: {e}", archive_path.display()))?;
+            if handle.backend == "container" {
+                return container_workspace_files(&archive);
+            }
+            let entries = burnbox_core::util::read_tar(&archive)?;
+            Ok(entries
+                .into_iter()
+                .filter(|e| e.kind == burnbox_core::util::TarKind::File)
+                .map(|e| (e.path, e.data))
+                .collect())
+        })();
+        let _ = std::fs::remove_file(&archive_path);
+        return result;
     }
     // Tier 1 and mock: the sanitized workspace mirror on the host *is* the
     // sandbox workspace, so read it directly.
@@ -686,11 +1003,16 @@ fn fetch_guest_archive(
 }
 
 fn materialize_snapshot(snap: &std::path::Path, files: &[(String, Vec<u8>)], max_entries: usize) -> Result<(), String> {
+    if files.len() > max_entries {
+        return Err(format!(
+            "guest export has {} files, exceeding the {} entry limit",
+            files.len(), max_entries
+        ));
+    }
     std::fs::create_dir_all(snap).map_err(|e| e.to_string())?;
-    for (rel, data) in files.iter().take(max_entries) {
-        if burnbox_safety::pull::validate_rel_path(rel).is_err() {
-            continue;
-        }
+    for (rel, data) in files {
+        burnbox_safety::pull::validate_rel_path(rel)
+            .map_err(|e| format!("unsafe guest export path '{rel}': {e}"))?;
         let dest = snap.join(rel);
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -753,6 +1075,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         &args.env,
         args.exec.clone(),
         args.cmd.clone(),
+        args.backend,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -773,11 +1096,10 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
     if args.dry_run {
         println!();
         println!("{}", ui::bold("Execution plan (dry run — no VM is booted)"));
-        println!("  backend: {} ({})", plan.backend_id, plan.spec.tier.description());
         println!("  1. create_instance  → {}", plan.spec.workdir.display());
         println!(
-            "  2. start            → {} (egress proxy, per-run token auth, net={})",
-            plan.backend_id, plan.spec.net_mode
+            "  2. start            → {}",
+            start_step_description(plan.spec.net_mode)
         );
         println!(
             "  3. sync_in          → {} sanitized bytes, one-way tar stream (no $HOME mounts)",
@@ -835,11 +1157,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
     };
 
     // ---- Real lifecycle (mock backend in this build) ----
-    let backend: Arc<dyn HypervisorBackend> = if std::env::var("BURNBOX_USE_MOCK").ok().as_deref() == Some("1") {
-        Arc::new(MockBackend::new())
-    } else {
-        backend_for(plan.spec.tier)
-    };
+    let backend: Arc<dyn HypervisorBackend> = Arc::clone(&plan.backend);
     let config = Config::load().unwrap_or_else(|_| Config::builtin());
 
     // Workdir + egress proxy.
@@ -1072,7 +1390,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
     // capability-proxy listener on its vmnet gateway IP — the only non-global
     // address Softnet allows (and a token is still required for any request).
     let mut exec_env = spec.env.clone();
-    if handle.backend == "tart" && spec.net_mode != NetMode::None {
+    if burnbox_backend::is_vm_backend(handle.backend.as_str()) && spec.net_mode != NetMode::None {
         let gateway = backend.gateway_addr(&handle);
         match (gateway, egress_policy.as_ref()) {
             (Some(gw), Some(policy)) => {
@@ -1126,7 +1444,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
     }
     timings.sync_ms = sync_started.elapsed().as_millis();
     // Stage the sanitized mirror for local diffing on non-VM tiers.
-    if handle.backend != "tart" {
+    if !burnbox_backend::is_vm_backend(handle.backend.as_str()) {
         let mirror = workdirs::mirror_dir(&spec.workdir);
         let _ = std::fs::remove_dir_all(&mirror);
         if let Err(e) = burnbox_safety::sanitizer::extract_safely(&plan.tar, &mirror) {
@@ -1167,7 +1485,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
                 use std::io::Write;
                 let _ = std::io::stdout().write_all(&res.stdout);
                 let _ = std::io::stderr().write_all(&res.stderr);
-                if handle.backend == "tart" {
+                if burnbox_backend::is_vm_backend(handle.backend.as_str()) {
                     export_tart_snapshot(&backend, &handle, &spec.workdir);
                 }
                 timings.burn_ms = guard.run_cleanup("exec finished");
@@ -1247,7 +1565,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
                 }
             }
         };
-        let watcher: PortWatch = if handle.backend == "tart" {
+        let watcher: PortWatch = if burnbox_backend::is_vm_backend(handle.backend.as_str()) {
             // Streaming fast path: ONE persistent `tart exec` prints a framed
             // /proc/net/tcp{,6} snapshot every 250ms; we diff frames instead of
             // spawning a `tart exec` per poll. If the stream cannot start at
@@ -1386,7 +1704,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
     while !interrupted() {
         std::thread::sleep(Duration::from_millis(100));
         let now = now_ms_epoch();
-        if handle.backend == "tart" && now.saturating_sub(last_export) >= 3000 {
+        if burnbox_backend::is_vm_backend(handle.backend.as_str()) && now.saturating_sub(last_export) >= 3000 {
             last_export = now;
             export_tart_snapshot(&backend, &handle, &spec.workdir);
         }
@@ -1409,7 +1727,7 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
     // One last guest export before the VM is stopped: the periodic export in
     // the loop runs every 3s, so without this the final seconds of a `--keep`
     // run would never reach `burnbox diff` / `pull`.
-    if handle.backend == "tart" {
+    if burnbox_backend::is_vm_backend(handle.backend.as_str()) {
         export_tart_snapshot(&backend, &handle, &spec.workdir);
     }
     timings.burn_ms = guard.run_cleanup(signal_name(sig));
@@ -1446,13 +1764,14 @@ pub fn run_dry_run_capture(args: &RunArgs) -> (String, bool) {
         &args.ports,
         args.keep,
         true,
-        false,
+        args.open,
         args.include_deps,
         args.expose_lan,
         args.fast,
         &args.env,
         args.exec.clone(),
         args.cmd.clone(),
+        args.backend,
     ) {
         Ok(p) => p,
         Err(e) => return (format!("error: {e}"), false),
@@ -1461,15 +1780,12 @@ pub fn run_dry_run_capture(args: &RunArgs) -> (String, bool) {
     out.push('\n');
     out.push_str("Execution plan (dry run — no VM is booted)\n");
     out.push_str(&format!(
-        "  backend: {} ({})\n  1. create_instance  → {}\n",
-        plan.backend_id,
-        plan.spec.tier.description(),
+        "  1. create_instance  → {}\n",
         plan.spec.workdir.display()
     ));
     out.push_str(&format!(
-        "  2. start            → {} (egress proxy, per-run token auth, net={})\n  3. sync_in          → {} sanitized bytes, one-way tar stream (no $HOME mounts)\n",
-        plan.backend_id,
-        plan.spec.net_mode,
+        "  2. start            → {}\n  3. sync_in          → {} sanitized bytes, one-way tar stream (no $HOME mounts)\n",
+        start_step_description(plan.spec.net_mode),
         plan.tar.len()
     ));
     if let Some(cmd) = &plan.spec.exec_cmd {
@@ -1531,6 +1847,10 @@ pub fn run_exec_with_timeout_capture(
         argv.push("--tier".into());
         argv.push(t.to_string());
     }
+    // MCP builds RunArgs in-process, then executes a child Burnbox process.
+    // Propagate the requested engine or the child silently falls back to auto.
+    argv.push("--backend".into());
+    argv.push(args.backend.as_str().into());
     if let Some(p) = args.profile {
         argv.push("--profile".into());
         argv.push(p.to_string());
@@ -1680,20 +2000,42 @@ fn note_for(f: &ForwardResult) -> String {
     }
 }
 
-/// Pulls the live `/workspace` contents out of a Tart guest and stages them
-/// under `workdir/pulled` so `burnbox diff` / `burnbox pull` can review them.
+/// Pulls the live `/workspace` contents out of a VM and stages them under
+/// `workdir/pulled` so `burnbox diff` / `burnbox pull` can review them. Export
+/// and materialization failures are surfaced; they never silently reuse a
+/// previous snapshot as though it were current.
 fn export_tart_snapshot(
     backend: &Arc<dyn HypervisorBackend>,
     handle: &burnbox_backend::traits::InstanceHandle,
     workdir: &std::path::Path,
 ) {
     let mirror = workdir.join("sandbox").join("workspace");
-    let Ok(files) = fetch_guest_archive(backend, handle, &mirror) else {
-        return;
+    let files = match fetch_guest_archive(backend, handle, &mirror) {
+        Ok(files) => files,
+        Err(e) => {
+            ui::warn_line(&format!("guest export failed for {}: {e}", handle.id));
+            return;
+        }
     };
     let staged = workdir.join("pulled");
-    let _ = std::fs::remove_dir_all(&staged);
-    let _ = materialize_snapshot(&staged, &files, 50_000);
+    let staging = workdir.join("pulled.staging");
+    let _ = std::fs::remove_dir_all(&staging);
+    if let Err(e) = materialize_snapshot(&staging, &files, 50_000) {
+        ui::warn_line(&format!("could not stage guest export for {}: {e}", handle.id));
+        let _ = std::fs::remove_dir_all(&staging);
+        return;
+    }
+    if let Err(e) = std::fs::remove_dir_all(&staged) {
+        if staged.exists() {
+            ui::warn_line(&format!("could not replace guest export for {}: {e}", handle.id));
+            let _ = std::fs::remove_dir_all(&staging);
+            return;
+        }
+    }
+    if let Err(e) = std::fs::rename(&staging, &staged) {
+        ui::warn_line(&format!("could not publish guest export for {}: {e}", handle.id));
+        let _ = std::fs::remove_dir_all(&staging);
+    }
 }
 
 /// Test hooks used by the CLI unit tests to exercise the signal path.
@@ -1799,11 +2141,114 @@ mod tests {
             &[],
             None,
             None,
+            BackendSelection::Auto,
         )
         .err()
         .expect("zero --max-disk must be refused");
         assert!(err.contains("--max-disk"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn container_export_selects_only_safe_workspace_files() {
+        use burnbox_core::util::{TarEntry, TarKind, TarWriter};
+
+        let entry = |path: &str, kind: TarKind, data: &[u8]| TarEntry {
+            path: path.into(),
+            kind,
+            data: data.to_vec(),
+            link_name: String::new(),
+            mode: 0o644,
+        };
+        let mut writer = TarWriter::new();
+        writer
+            .add(&entry("/workspace/src/app.txt", TarKind::File, b"ok"))
+            .unwrap();
+        writer
+            .add(&entry("/etc/passwd", TarKind::File, b"not workspace"))
+            .unwrap();
+        writer
+            .add(&entry("/bin/sh", TarKind::Symlink, b""))
+            .unwrap();
+        let files = container_workspace_files(&writer.finish()).unwrap();
+        assert_eq!(files, vec![("src/app.txt".to_string(), b"ok".to_vec())]);
+
+        let mut unsafe_writer = TarWriter::new();
+        unsafe_writer
+            .add(&entry("workspace/../escape", TarKind::File, b"bad"))
+            .unwrap();
+        assert!(container_workspace_files(&unsafe_writer.finish()).is_err());
+
+        let mut link_writer = TarWriter::new();
+        link_writer
+            .add(&entry("/workspace/link", TarKind::Symlink, b""))
+            .unwrap();
+        assert!(container_workspace_files(&link_writer.finish()).is_err());
+    }
+
+    #[test]
+    fn container_export_accepts_pax_and_gnu_long_names() {
+        fn raw_entry(path: &str, kind: u8, payload: &[u8]) -> Vec<u8> {
+            assert!(path.len() <= 100);
+            let mut header = [0u8; 512];
+            header[..path.len()].copy_from_slice(path.as_bytes());
+            header[100..108].copy_from_slice(b"0000644\0");
+            let size = format!("{:011o}\0", payload.len());
+            header[124..136].copy_from_slice(size.as_bytes());
+            header[148..156].fill(b' ');
+            header[156] = kind;
+            let sum: u64 = header.iter().map(|b| *b as u64).sum();
+            let checksum = format!("{sum:06o}\0 ");
+            header[148..156].copy_from_slice(checksum.as_bytes());
+            let mut out = header.to_vec();
+            out.extend_from_slice(payload);
+            out.resize(out.len().div_ceil(512) * 512, 0);
+            out
+        }
+        fn pax_record(key: &str, value: &str) -> Vec<u8> {
+            let mut length = key.len() + value.len() + 4;
+            loop {
+                let record = format!("{length} {key}={value}\n");
+                if record.len() == length {
+                    return record.into_bytes();
+                }
+                length = record.len();
+            }
+        }
+
+        let mut archive = raw_entry(
+            "global",
+            b'g',
+            &pax_record("comment", "outside workspace"),
+        );
+        archive.extend(raw_entry(
+            "pax",
+            b'x',
+            &pax_record("path", "workspace/long.txt"),
+        ));
+        archive.extend(raw_entry("ignored", b'0', b"pax"));
+        archive.extend(raw_entry("gnu", b'L', b"workspace/gnu.txt\0"));
+        archive.extend(raw_entry("ignored", b'0', b"gnu"));
+        archive.extend([0u8; 1024]);
+        assert_eq!(
+            container_workspace_files(&archive).unwrap(),
+            vec![
+                ("long.txt".to_string(), b"pax".to_vec()),
+                ("gnu.txt".to_string(), b"gnu".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn dry_run_start_step_does_not_claim_an_offline_proxy() {
+        assert_eq!(
+            start_step_description(NetMode::None),
+            "no egress proxy (offline), net=none"
+        );
+        assert_eq!(
+            start_step_description(NetMode::Allowlist),
+            "egress proxy, per-run token auth, net=allowlist"
+        );
     }
 
     #[test]

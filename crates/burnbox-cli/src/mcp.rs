@@ -21,7 +21,7 @@ use crate::BurnOutcome;
 use crate::run;
 use crate::state;
 use crate::workdirs;
-use burnbox_core::types::{NetMode, Profile, RunStatus, Tier};
+use burnbox_core::types::{BackendSelection, NetMode, Profile, RunStatus, Tier};
 use burnbox_core::util::Json;
 use burnbox_safety::pull::{compute_diff, pull_changes, render_diff};
 use std::collections::BTreeMap;
@@ -354,10 +354,12 @@ impl McpServer {
             max_mem,
             include_deps,
             fast,
+            backend,
         } = audit_request(args)?;
         let audit_args = cli::AuditArgs {
             target: Some(target.display().to_string()),
             tier,
+            backend,
             profile,
             net,
             allow,
@@ -457,6 +459,7 @@ impl McpServer {
         let run_args = cli::RunArgs {
             target: Some(target.display().to_string()),
             tier: run_req.tier,
+            backend: run_req.backend,
             profile: run_req.profile,
             net: run_req.net,
             allow: run_req.allow,
@@ -1045,6 +1048,7 @@ pub fn tool_definitions() -> Vec<Json> {
             ("inputSchema", schema(vec![
                 ("target", target_prop.clone()),
                 ("tier", prop_enum("string", &["auto", "lite", "linux", "macos"], "Force a tier (default: auto-routed).")),
+                ("backend", prop_enum("string", &["auto", "container", "tart", "seatbelt"], "Isolation engine; container is offline Linux exec only.")),
                 ("profile", prop_enum("string", &["web", "api", "android", "macos", "interview", "agent"], "Egress profile (default: auto-detected).")),
                 ("net", prop_enum("string", &["allowlist", "nat", "none"], "Network mode (default: allowlist).")),
                 ("allow", prop("array", "Extra read-only domains (GET/HEAD only).")),
@@ -1074,6 +1078,7 @@ pub fn tool_definitions() -> Vec<Json> {
                 ("target", target_prop.clone()),
                 ("exec", prop("string", "Command to run inside the sandbox (required).")),
                 ("tier", prop_enum("string", &["auto", "lite", "linux", "macos"], "Force a tier.")),
+                ("backend", prop_enum("string", &["auto", "container", "tart", "seatbelt"], "Isolation engine; container is offline Linux exec only.")),
                 ("profile", prop_enum("string", &["web", "api", "android", "macos", "interview", "agent"], "Egress profile.")),
                 ("net", prop_enum("string", &["allowlist", "nat", "none"], "Network mode.")),
                 ("allow", prop("array", "Extra read-only domains.")),
@@ -1247,6 +1252,7 @@ fn resolve_target_arg(args: &Json) -> Result<PathBuf, String> {
 
 struct AuditRequest {
     tier: Option<Tier>,
+    backend: BackendSelection,
     profile: Option<Profile>,
     net: Option<NetMode>,
     allow: Vec<String>,
@@ -1263,6 +1269,7 @@ fn audit_request(args: &Json) -> Result<AuditRequest, RpcError> {
     let r = RunRequest::from_json(args)?;
     Ok(AuditRequest {
         tier: r.tier,
+        backend: r.backend,
         profile: r.profile,
         net: r.net,
         allow: r.allow,
@@ -1278,6 +1285,7 @@ fn audit_request(args: &Json) -> Result<AuditRequest, RpcError> {
 
 struct RunRequest {
     tier: Option<Tier>,
+    backend: BackendSelection,
     profile: Option<Profile>,
     net: Option<NetMode>,
     allow: Vec<String>,
@@ -1309,6 +1317,11 @@ impl RunRequest {
                 v.parse::<Tier>()
                     .map_err(|e| RpcError::new(INVALID_PARAMS, e))?,
             ),
+        };
+        let backend = match s("backend") {
+            None => BackendSelection::Auto,
+            Some(v) => cli::parse_backend(&v)
+                .map_err(|e| RpcError::new(INVALID_PARAMS, e))?,
         };
         let profile = match s("profile") {
             None => None,
@@ -1358,6 +1371,7 @@ impl RunRequest {
         let clipboard = args.get("clipboard").and_then(Json::as_bool);
         Ok(Self {
             tier,
+            backend,
             profile,
             net,
             allow: str_list("allow"),
@@ -1809,6 +1823,23 @@ mod tests {
             .and_then(Json::as_str)
             .unwrap();
         assert!(text.contains("does not exist"), "{text}");
+    }
+
+    #[test]
+    fn run_request_rejects_future_backends_like_the_cli() {
+        let request = Json::parse(r#"{"backend":"libkrun"}"#).unwrap();
+        let error = match RunRequest::from_json(&request) {
+            Err(error) => error,
+            Ok(_) => panic!("libkrun must be rejected by MCP"),
+        };
+        assert_eq!(error.code, INVALID_PARAMS);
+        assert!(error.message.contains("future engine"), "{}", error.message);
+
+        let request = Json::parse(r#"{"backend":"container"}"#).unwrap();
+        assert_eq!(
+            RunRequest::from_json(&request).unwrap().backend,
+            BackendSelection::Container
+        );
     }
 
     #[test]
