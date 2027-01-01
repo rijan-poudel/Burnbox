@@ -1365,6 +1365,12 @@ pub fn cmd_run(args: &RunArgs) -> i32 {
         "received {} — cleaning up",
         signal_name(sig)
     ));
+    // One last guest export before the VM is stopped: the periodic export in
+    // the loop runs every 3s, so without this the final seconds of a `--keep`
+    // run would never reach `burnbox diff` / `pull`.
+    if handle.backend == "tart" {
+        export_tart_snapshot(&backend, &handle, &spec.workdir);
+    }
     timings.burn_ms = guard.run_cleanup(signal_name(sig));
     // Mark cleanup complete so Drop does not run it twice.
     armed.store(false, Ordering::SeqCst);

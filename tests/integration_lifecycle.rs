@@ -2412,3 +2412,78 @@ fn ls_json_emits_one_parseable_object_with_sandboxes_and_the_warm_pool() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&target);
 }
+
+/// A Tart run (`--keep` on Tier 2) never stages the host-side mirror: the
+/// guest workspace is exported to `state/runs/<id>/pulled/`. `burnbox diff` and
+/// `burnbox pull` used to hard-require the mirror, so they failed with "no
+/// workspace mirror" for every real-VM run. They must accept the guest export.
+#[test]
+fn diff_and_pull_work_on_a_tart_run_that_only_has_the_guest_export() {
+    let home = unique_tmp("tart-pulled-home");
+    let target = unique_tmp("tart-pulled-target");
+    fs::write(target.join("keep.txt"), "unchanged\n").unwrap();
+    fs::write(target.join("edited.txt"), "before\n").unwrap();
+
+    let runs = home.join("state").join("runs");
+    let workdir = runs.join("bb-tartvm");
+    let pulled = workdir.join("pulled");
+    fs::create_dir_all(&pulled).unwrap();
+    fs::write(pulled.join("keep.txt"), "unchanged\n").unwrap();
+    fs::write(pulled.join("edited.txt"), "after\n").unwrap();
+    fs::write(pulled.join("brand-new.txt"), "new\n").unwrap();
+    let json = format!(
+        r#"{{"id":"bb-tartvm","target":"{}","tier":"linux","profile":"web","backend":"tart","pid":999999,"created_at":"2026-12-30T00:00:00Z","keep":true,"status":"kept","workdir":"{}","host_bind":"127.0.0.1","forwarded_ports":[],"egress_token":"t","vm_name":"burnbox-bb-tartvm"}}"#,
+        target.display(),
+        workdir.display()
+    );
+    fs::write(runs.join("bb-tartvm.json"), json).unwrap();
+
+    // diff: must see both the edit and the new file (no mirror on disk).
+    let out = Command::new(burnbox_bin())
+        .args(["diff", "bb-tartvm"])
+        .env("BURNBOX_HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "diff must work off the guest export: {stdout} {stderr}"
+    );
+    assert!(stdout.contains("edited.txt"), "{stdout}");
+    assert!(stdout.contains("brand-new.txt"), "{stdout}");
+
+    // pull --dry-run previews, then pull applies and undo reverts.
+    let out = Command::new(burnbox_bin())
+        .args(["pull", "bb-tartvm", "--dry-run"])
+        .env("BURNBOX_HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "pull --dry-run: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read_to_string(target.join("edited.txt")).unwrap(), "before\n");
+
+    let out = Command::new(burnbox_bin())
+        .args(["pull", "bb-tartvm", "--force"])
+        .env("BURNBOX_HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "pull: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read_to_string(target.join("edited.txt")).unwrap(), "after\n");
+    assert_eq!(fs::read_to_string(target.join("brand-new.txt")).unwrap(), "new\n");
+
+    let out = Command::new(burnbox_bin())
+        .args(["undo", "bb-tartvm"])
+        .env("BURNBOX_HOME", &home)
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "undo: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read_to_string(target.join("edited.txt")).unwrap(), "before\n");
+    assert!(!target.join("brand-new.txt").exists());
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&target);
+}

@@ -544,14 +544,16 @@ impl McpServer {
             Ok(m) => m,
             Err(e) => return Ok(tool_error(e)),
         };
-        let mirror = workdirs::mirror_dir(&manifest.workdir);
-        if !mirror.is_dir() {
+        // Tart runs export the guest workspace to `pulled/`; Tier 1/mock runs
+        // leave the host-side mirror. Accept either.
+        let Some(guest_root) = workdirs::guest_snapshot(&manifest.workdir) else {
             return Ok(tool_error(format!(
-                "no workspace mirror at {} (was this run kept? pass --keep on run)",
-                mirror.display()
+                "no sandbox workspace for {} ({} or {}) — was this run kept? pass --keep on run",
+                manifest.id,
+                manifest.workdir.join("pulled").display(),
+                workdirs::mirror_dir(&manifest.workdir).display()
             )));
-        }
-        let guest_root = pulled_snapshot(&manifest).unwrap_or(mirror);
+        };
         match compute_diff(&manifest.target, &guest_root) {
             Ok(changes) => {
                 let mut text = render_diff(&changes);
@@ -609,14 +611,15 @@ impl McpServer {
             .and_then(Json::as_str)
             .map(str::to_string)
             .filter(|s| !s.trim().is_empty());
-        let mirror = workdirs::mirror_dir(&manifest.workdir);
-        if !mirror.is_dir() {
+        // Either the guest export (Tart) or the host mirror (Tier 1/mock).
+        let Some(guest_root) = workdirs::guest_snapshot(&manifest.workdir) else {
             return Ok(tool_error(format!(
-                "no workspace mirror at {} — nothing to pull",
-                mirror.display()
+                "no sandbox workspace for {} ({} or {}) — nothing to pull",
+                manifest.id,
+                manifest.workdir.join("pulled").display(),
+                workdirs::mirror_dir(&manifest.workdir).display()
             )));
-        }
-        let guest_root = pulled_snapshot(&manifest).unwrap_or(mirror);
+        };
         let changes = match compute_diff(&manifest.target, &guest_root) {
             Ok(c) => c,
             Err(e) => return Ok(tool_error(e)),
@@ -1570,15 +1573,6 @@ fn burn_one(id: &str) -> Option<String> {
             outcome.rc,
             outcome.warnings.join("; ")
         ))
-    }
-}
-
-fn pulled_snapshot(m: &burnbox_core::types::RunManifest) -> Option<PathBuf> {
-    let dir = m.workdir.join("pulled");
-    if dir.is_dir() {
-        Some(dir)
-    } else {
-        None
     }
 }
 

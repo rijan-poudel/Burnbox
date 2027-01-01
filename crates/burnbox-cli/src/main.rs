@@ -356,15 +356,17 @@ fn cmd_diff(id: Option<&str>) -> i32 {
             return 1;
         }
     };
-    let mirror = workdirs::mirror_dir(&m.workdir);
-    if !mirror.is_dir() {
+    // Either the guest export (`pulled/`, Tart runs) or the host-side mirror
+    // (Tier 1 / mock runs) — Tart runs never stage the mirror.
+    let Some(guest_root) = workdirs::guest_snapshot(&m.workdir) else {
         ui::err_line(&format!(
-            "no workspace mirror at {} (was this run kept? try --keep)",
-            mirror.display()
+            "no sandbox workspace for {} ({} or {}) — was this run kept? try --keep",
+            m.id,
+            m.workdir.join("pulled").display(),
+            workdirs::mirror_dir(&m.workdir).display()
         ));
         return 1;
-    }
-    let guest_root = pulled_snapshot(&m).unwrap_or(mirror);
+    };
     match compute_diff(&m.target, &guest_root) {
         Ok(changes) => {
             print!("{}", render_diff(&changes));
@@ -388,14 +390,18 @@ fn cmd_pull(args: &cli::PullArgs) -> i32 {
             return 1;
         }
     };
-    let mirror = workdirs::mirror_dir(&m.workdir);
-    if !mirror.is_dir() {
+    // A Tart run exports the guest workspace to `pulled/`; a Tier 1/mock run
+    // leaves the host-side mirror. Accept either — requiring the mirror made
+    // `pull` impossible on a real VM.
+    let Some(guest_root) = workdirs::guest_snapshot(&m.workdir) else {
         ui::err_line(&format!(
-            "no workspace mirror at {} — nothing to pull",
-            mirror.display()
+            "no sandbox workspace for {} ({} or {}) — nothing to pull",
+            m.id,
+            m.workdir.join("pulled").display(),
+            workdirs::mirror_dir(&m.workdir).display()
         ));
         return 1;
-    }
+    };
     let baseline = workdirs::load_baseline(&m.workdir);
     let backups = match state::backups_dir() {
         Ok(b) => b,
@@ -403,12 +409,6 @@ fn cmd_pull(args: &cli::PullArgs) -> i32 {
             ui::err_line(&e);
             return 1;
         }
-    };
-    // Prefer a pulled copy stored via `burnbox diff`/exec tar path if present.
-    let guest_root = if let Some(extracted) = pulled_snapshot(&m) {
-        extracted
-    } else {
-        mirror.clone()
     };
     if args.dry_run {
         // Preview only: show what would change, touch nothing on the host.
