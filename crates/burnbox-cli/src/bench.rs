@@ -60,6 +60,14 @@ pub fn render_run(b: &RunBench) -> String {
     out
 }
 
+/// A well-formed, empty POSIX ustar archive: the two 512-byte zero blocks a
+/// reader needs to see an end-of-archive marker. `tar xf -` accepts this and
+/// extracts nothing; a zero-length stream is an error ("This does not look
+/// like a tar archive"), which is why `bench` must send this and not `b""`.
+pub fn empty_tar_archive() -> Vec<u8> {
+    burnbox_core::util::TarWriter::new().finish()
+}
+
 /// Measures one `exec` round-trip against `backend` for its tier.
 fn exec_once(
     backend: &Arc<dyn HypervisorBackend>,
@@ -214,7 +222,12 @@ pub fn bench_run(tier: Tier, warm_path: bool, config: &Config) -> Result<RunBenc
     }
     phases.push(Phase { label: "boot/ready", ms: t.elapsed().as_millis() });
     let t = Instant::now();
-    backend.sync_in(&handle, b"")?;
+    // Send a valid, *empty* tar archive — not zero bytes. The guest runs
+    // `tar xf -` over `tart exec -i`; GNU tar refuses an empty stdin with
+    // "This does not look like a tar archive" (exit 2), so a zero-byte sync
+    // would fail the whole bench on a real VM (the mock backend accepts any
+    // bytes, which is why this only shows on hardware).
+    backend.sync_in(&handle, &empty_tar_archive())?;
     phases.push(Phase { label: "sync_in (empty)", ms: t.elapsed().as_millis() });
     let (exec_ms, _code) = exec_once(&backend, &handle);
     phases.push(Phase { label: "exec #1", ms: exec_ms });
@@ -351,6 +364,43 @@ pub fn cmd_bench(args: &BenchArgs) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_tar_archive_is_a_valid_two_zero_block_end_of_archive() {
+        // `tar xf -` on the guest rejects a zero-length stdin ("This does not
+        // look like a tar archive", exit 2); it accepts an archive that ends
+        // with (at least) two all-zero 512-byte blocks and extracts nothing.
+        // bench used to pass `b""` and only the mock backend hid it.
+        let a = empty_tar_archive();
+        assert!(a.len() >= 1024, "must carry the end-of-archive blocks: {}", a.len());
+        assert_eq!(a.len() % 512, 0, "tar archives are whole 512-byte blocks");
+        assert!(
+            a.iter().all(|b| *b == 0),
+            "an empty archive has no headers, only zero blocks"
+        );
+        assert_eq!(
+            burnbox_core::util::read_tar(&a).expect("reads as a tar").len(),
+            0,
+            "the archive must extract zero entries"
+        );
+        // Sanity: the real GNU tar on this host agrees it is a tar (Linux CI
+        // only — macOS ships bsdtar, which also accepts an empty archive).
+        #[cfg(target_os = "linux")]
+        if let Ok(mut child) = std::process::Command::new("tar")
+            .args(["tf", "-"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&a);
+            }
+            let status = child.wait().expect("tar exits");
+            assert!(status.success(), "tar must accept the empty archive: {status}");
+        }
+    }
 
     #[test]
     fn proxy_roundtrip_is_measured_through_the_real_portmap() {

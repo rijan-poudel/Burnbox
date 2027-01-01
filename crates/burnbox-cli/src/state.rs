@@ -148,7 +148,7 @@ pub fn reap(include_kept: bool) -> Result<ReapReport, String> {
                 // A VM that is already gone is not an error worth failing gc
                 // over; anything else (tart missing, a refused delete) keeps
                 // the manifest so a later gc retries instead of leaking it.
-                if !e.contains("not found") && !e.contains("does not exist") {
+                if !crate::warm::vm_already_gone(&e) {
                     report.errors.push(format!("{vm}: {e}"));
                     report.skipped_unreaped.push(m.id.clone());
                     continue;

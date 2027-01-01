@@ -2,7 +2,7 @@ CARGO ?= cargo
 BIN   := target/release/burnbox
 FIXTURE := tests/fixtures/dirty-repo
 
-.PHONY: all build release test lint clippy fmt smoke clean check musl-init
+.PHONY: all build release test lint clippy fmt smoke smoke-macos clean check musl-init
 
 all: build
 
@@ -36,6 +36,12 @@ smoke: release
 	-$(BIN) run $(FIXTURE) --dry-run || true
 	@echo "== burnbox run $(FIXTURE) --tier lite --net none --dry-run (mock backend) =="
 	BURNBOX_USE_MOCK=1 $(BIN) run $(FIXTURE) --tier lite --net none --dry-run
+
+# Real-hardware smoke test for the Tier 2 paths CI cannot exercise (warm VM
+# pool, warm claim + burn, ls --json, bench). Needs macOS + Apple Silicon +
+# Tart + Softnet; run `burnbox setup --yes` first.
+smoke-macos: release
+	BURNBOX=$(BIN) sh scripts/smoke-macos.sh
 
 # Phase 2: static musl guest init (`burnbox-init` over virtio-vsock) ships with
 # the embedded libkrun backend. This target is intentionally explicit so nobody

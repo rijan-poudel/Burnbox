@@ -183,6 +183,15 @@ pub fn warm_vm_alive(m: &WarmManifest) -> bool {
     tart_quiet(&["ip", &m.vm_name(), "--resolver", "agent", "--wait", "1"])
 }
 
+/// True when `tart`'s error text means the VM simply is not there any more
+/// (`tart delete` on a VM that was already removed by hand, or a VM that died
+/// on its own). Callers treat "already gone" as success so a stale manifest
+/// can be cleaned up instead of retrying a delete forever.
+pub fn vm_already_gone(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("not found") || lower.contains("does not exist") || lower.contains("no such")
+}
+
 /// Stops and deletes a sandbox VM by name, refusing base images. Shared with
 /// `state::reap` so `burnbox gc` can delete the VM of a dead/kept run manifest
 /// (including a claimed warm VM, which keeps its `burnbox-warm-<hex>` name).
@@ -207,10 +216,20 @@ pub fn stop_and_delete_vm(vm: &str) -> Result<(), String> {
         .output()
     {
         Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => Err(format!(
-            "tart delete {vm}: {}",
-            String::from_utf8_lossy(&o.stderr).trim()
-        )),
+        Ok(o) => {
+            let msg = format!(
+                "tart delete {vm}: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            );
+            // The VM is already gone (deleted by hand, or it died): the caller's
+            // goal — "this VM no longer exists" — holds, so don't hold the
+            // manifest hostage to a delete that can never succeed.
+            if vm_already_gone(&msg) {
+                Ok(())
+            } else {
+                Err(msg)
+            }
+        }
         Err(e) => Err(format!("tart delete {vm}: {e}")),
     }
 }
@@ -890,6 +909,47 @@ mod tests {
             assert!(report.reaped.is_empty(), "must not claim a reaped VM: {:?}", report.reaped);
             assert!(!report.errors.is_empty(), "must report the failed delete");
             assert!(manifest_path("warm-stuck001").unwrap().exists());
+            std::env::set_var("PATH", old_path);
+        });
+    }
+
+    #[test]
+    fn a_vm_that_is_already_gone_is_not_a_delete_failure() {
+        let _guard = env_lock();
+        with_home("gc-gone", |home| {
+            // `tart delete` on a VM that was removed by hand (or died) fails
+            // with "does not exist" / "not found" — that is NOT a reason to
+            // keep the manifest (burn / warm --stop / gc would then retry a
+            // delete that can never succeed). Contrast with the "busy" test
+            // above, where the manifest must survive.
+            let bin = home.join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            let shim = bin.join("tart");
+            fs::write(
+                &shim,
+                "#!/bin/sh\nif [ \"$1\" = ip ]; then exit 1; fi\nif [ \"$1\" = delete ]; then echo \"VM 'burnbox-warm-gone00002' does not exist\" >&2; exit 1; fi\nexit 0\n",
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let old_path = std::env::var("PATH").unwrap_or_default();
+            std::env::set_var("PATH", format!("{}:{old_path}", bin.display()));
+            let m = sample("warm-gone00002", WarmStatus::Ready, NetMode::None);
+            fs::create_dir_all(&m.workdir).unwrap();
+            save_warm_manifest(&m).unwrap();
+
+            assert!(vm_already_gone("tart delete x: VM 'x' does not exist"));
+            assert!(vm_already_gone("Error: VM 'x' not found"));
+            assert!(vm_already_gone("tart delete x: no such VM"));
+            assert!(!vm_already_gone("tart delete x: busy"));
+            assert!(stop_and_delete_vm("burnbox-warm-gone00002").is_ok());
+
+            let report = reap_warm();
+            assert_eq!(report.reaped, vec!["warm-gone00002".to_string()]);
+            assert!(!manifest_path("warm-gone00002").unwrap().exists());
             std::env::set_var("PATH", old_path);
         });
     }
