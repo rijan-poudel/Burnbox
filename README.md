@@ -581,6 +581,12 @@ The `run` lifecycle can be exercised end-to-end without a hypervisor via the det
 BURNBOX_USE_MOCK=1 burnbox run tests/fixtures/dirty-repo --tier lite --net none --exec "echo hi"
 ```
 
+CI runs against that mock backend (and fake `tart` shims), so the Tier 2 paths that need a real hypervisor — the warm VM pool, the streaming port watch, `burnbox bench --tier linux` — are only exercised on real hardware. On an Apple Silicon Mac with Tart + Softnet installed (`burnbox setup --yes`), one command walks through all of them and prints PASS/FAIL per check (it uses an isolated `BURNBOX_HOME` and cleans up after itself):
+
+```sh
+sh scripts/smoke-macos.sh
+```
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
