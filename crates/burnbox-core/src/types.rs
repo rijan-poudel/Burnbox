@@ -7,6 +7,61 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
+/// Which isolation engine should serve a sandbox.
+///
+/// `Auto` is resolved by the backend registry using the host, tier, and network
+/// posture. `Libkrun` is parsed deliberately so a future backend fails with an
+/// actionable message instead of looking like a typo.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BackendSelection {
+    #[default]
+    Auto,
+    Container,
+    Tart,
+    Seatbelt,
+    Libkrun,
+}
+
+impl BackendSelection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            BackendSelection::Auto => "auto",
+            BackendSelection::Container => "container",
+            BackendSelection::Tart => "tart",
+            BackendSelection::Seatbelt => "seatbelt",
+            BackendSelection::Libkrun => "libkrun",
+        }
+    }
+
+    pub fn choices() -> &'static str {
+        "auto|container|tart|seatbelt|libkrun"
+    }
+}
+
+impl fmt::Display for BackendSelection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+
+impl FromStr for BackendSelection {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(BackendSelection::Auto),
+            "container" => Ok(BackendSelection::Container),
+            "tart" => Ok(BackendSelection::Tart),
+            "seatbelt" => Ok(BackendSelection::Seatbelt),
+            "libkrun" => Ok(BackendSelection::Libkrun),
+            _ => Err(format!(
+                "unknown backend '{s}' (expected {})",
+                BackendSelection::choices()
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Tier {
     Lite,
@@ -183,6 +238,11 @@ pub struct BackendCaps {
     /// IPv4 destination). Without this the audit must not claim egress is
     /// contained.
     pub egress_filter: bool,
+    /// A backend can request an offline boundary without providing filtered
+    /// online egress. For Apple container this means no guest networks (plus
+    /// `--no-dns` in the driver), not proof that every host/runtime service is
+    /// offline; the audit must retain that caveat.
+    pub offline_filter: bool,
 }
 
 impl BackendCaps {
@@ -213,6 +273,8 @@ impl BackendCaps {
         }
         if self.egress_filter {
             items.push("netfilter");
+        } else if self.offline_filter {
+            items.push("offline");
         }
         items.join(", ")
     }
@@ -248,6 +310,8 @@ pub struct SandboxSpec {
     pub id: String,
     pub target: PathBuf,
     pub tier: Tier,
+    /// Requested engine. `Auto` is resolved once when the run plan is built.
+    pub backend: BackendSelection,
     pub profile: Profile,
     pub net_mode: NetMode,
     pub allow_domains: Vec<String>,

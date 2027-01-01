@@ -14,7 +14,7 @@ pub const SOFTNET_INSTALL: &str = "brew install openai/tools/softnet";
 /// allows it; the capability proxy listens there). Say so rather than claiming
 /// loopback is gone.
 fn gateway_caveat(caps: &BackendCaps) -> &'static str {
-    if caps.kernel_isolation {
+    if caps.egress_filter {
         " (Softnet; gateway host IP reachable for the proxy)"
     } else {
         ""
@@ -26,11 +26,14 @@ fn gateway_caveat(caps: &BackendCaps) -> &'static str {
 /// SUID fix when Softnet is installed), else the install command.
 fn softnet_fix(prereqs: &PrereqReport) -> String {
     for hint in &prereqs.hints {
-        if hint.contains("SUID") || hint.contains("passwordless sudo") {
+        if hint.contains("SUID") || hint.contains("passwordless sudo") || hint.contains("--backend tart") {
             return hint.clone();
         }
     }
     if let Some(hint) = prereqs.hints.iter().find(|h| h.contains("burnbox setup")) {
+        return hint.clone();
+    }
+    if let Some(hint) = prereqs.hints.first() {
         return hint.clone();
     }
     format!("run `burnbox setup --yes` or install Softnet: {SOFTNET_INSTALL}")
@@ -78,15 +81,31 @@ pub fn evaluate(
     // backend without that capability has a NAT'd NIC the guest controls: LAN,
     // loopback-to-host and metadata endpoints would be reachable, so we fail
     // closed and print the exact install command instead of pretending.
-    let net_status = if caps.egress_filter {
+    let offline_ok = caps.egress_filter || caps.offline_filter;
+    // Apple container removes the guest NIC and disables DNS, but that is not
+    // proof that every host/runtime service is offline. Keep the useful
+    // offline-exec path while making the receipt warn instead of overclaiming.
+    let apple_container_offline_request = backend_id == "container"
+        && spec.net_mode == NetMode::None
+        && caps.offline_filter
+        && !caps.egress_filter;
+    let net_status = if apple_container_offline_request {
+        CheckStatus::Warn
+    } else if (spec.net_mode == NetMode::None && offline_ok) || caps.egress_filter {
         CheckStatus::Pass
     } else {
         CheckStatus::Fail
     };
     let net_detail = match spec.net_mode {
         NetMode::None => {
-            if caps.egress_filter {
-                "OFFLINE: zero outbound packets (boundary deny)".into()
+            if apple_container_offline_request {
+                "WARN: no container networks and DNS disabled; not proof that all host/runtime services are offline".into()
+            } else if offline_ok {
+                if caps.egress_filter {
+                    "OFFLINE: zero outbound packets (boundary deny)".into()
+                } else {
+                    "OFFLINE: zero outbound packets (backend network none)".into()
+                }
             } else {
                 format!(
                     "NOT ENFORCED: this backend has no offline switch — Softnet is what makes the VM default-denied: {}",
@@ -359,6 +378,29 @@ mod tests {
                 "must print the exact install command: {rendered}"
             );
         }
+    }
+
+    #[test]
+    fn apple_container_offline_is_not_a_host_wide_offline_claim() {
+        let caps = BackendCaps {
+            kernel_isolation: true,
+            offline_filter: true,
+            ..Default::default()
+        };
+        let mut s = spec();
+        s.net_mode = NetMode::None;
+        let report = evaluate(
+            &s,
+            &SanitizeReport::default(),
+            &caps,
+            &PrereqReport::ready(),
+            &[],
+            "container",
+        );
+        let rendered = report.render();
+        assert!(rendered.contains("[WARN] Egress"), "{rendered}");
+        assert!(rendered.contains("not proof"), "{rendered}");
+        assert!(!rendered.contains("zero outbound packets"), "{rendered}");
     }
 
     #[test]

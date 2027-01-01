@@ -120,6 +120,7 @@ impl HypervisorBackend for MockBackend {
             auto_localhost: true,
             kernel_isolation: true,
             egress_filter: true,
+            offline_filter: true,
         }
     }
 

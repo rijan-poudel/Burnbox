@@ -2,9 +2,9 @@
 
 use crate::ui;
 use burnbox_backend::traits::HypervisorBackend;
-use burnbox_backend::{SeatbeltBackend, TartBackend};
+use burnbox_backend::{ContainerBackend, SeatbeltBackend, TartBackend};
 use burnbox_core::profiles::domain_matches;
-use burnbox_core::types::{NetMode, Tier};
+use burnbox_core::types::{BackendSelection, NetMode, Tier};
 use burnbox_core::util::{burnbox_home, format_bytes};
 use burnbox_core::{Config, SandboxSpec};
 use std::path::Path;
@@ -124,6 +124,7 @@ pub fn run() -> i32 {
         id: "doctor".into(),
         target: ".".into(),
         tier,
+        backend: burnbox_core::types::BackendSelection::Auto,
         profile: burnbox_core::types::Profile::Web,
         net_mode: NetMode::None,
         allow_domains: vec![],
@@ -155,12 +156,16 @@ pub fn run() -> i32 {
 
     let seatbelt: Box<dyn HypervisorBackend> = Box::new(SeatbeltBackend::new());
     let tart: Box<dyn HypervisorBackend> = Box::new(TartBackend::new());
-    for (label, backend, tier) in [
-        ("tier lite (seatbelt/bwrap)", &seatbelt, Tier::Lite),
-        ("tier linux (tart + Linux VM)", &tart, Tier::Linux),
-        ("tier macos (tart + macOS VM)", &tart, Tier::Macos),
+    let container: Box<dyn HypervisorBackend> = Box::new(ContainerBackend::new());
+    for (label, backend, tier, selection) in [
+        ("tier lite (seatbelt/bwrap)", &seatbelt, Tier::Lite, BackendSelection::Auto),
+        ("tier linux (tart + Linux VM)", &tart, Tier::Linux, BackendSelection::Auto),
+        ("tier macos (tart + macOS VM)", &tart, Tier::Macos, BackendSelection::Auto),
+        ("tier linux (apple container, offline)", &container, Tier::Linux, BackendSelection::Container),
     ] {
-        let report = backend.check_prereqs(&dummy(tier), &config);
+        let mut backend_spec = dummy(tier);
+        backend_spec.backend = selection;
+        let report = backend.check_prereqs(&backend_spec, &config);
         let caps = backend.caps().describe();
         if report.ok {
             println!("  {} {:<30} {}", ui::green("✓"), label, ui::dim(&caps));
@@ -178,6 +183,7 @@ pub fn run() -> i32 {
     println!("\n{}", ui::bold("Tools"));
     for (name, why) in [
         ("tart", "Tier 2/3 microVM driver (macOS)"),
+        ("container", "Apple container CLI/service (offline Linux)"),
         ("softnet", "Tart packet filter: blocks LAN/metadata egress (macOS 26+)"),
         ("bwrap", "Tier 1 offline sandbox driver (Linux)"),
         ("sandbox-exec", "Tier 1 deny-first sandbox driver (macOS)"),
@@ -185,7 +191,16 @@ pub fn run() -> i32 {
         let found = binary_exists(name);
         // Softnet also needs root (SUID bit or passwordless sudo) to create
         // its vmnet interface — spell that out instead of a bare "found".
-        let (state, fix) = if name == "softnet" && cfg!(target_os = "macos") {
+        let (state, fix) = if name == "container" {
+            if !found {
+                ("not found".to_string(), None)
+            } else {
+                match burnbox_backend::container::container_health() {
+                    Ok(()) => ("found; service healthy".to_string(), None),
+                    Err(e) => ("found; service not healthy".to_string(), Some(e)),
+                }
+            }
+        } else if name == "softnet" && cfg!(target_os = "macos") {
             match burnbox_backend::tart::softnet_doctor_status() {
                 None => ("found (ready)".to_string(), None),
                 Some((status, fix)) => (status, fix),

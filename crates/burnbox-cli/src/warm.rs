@@ -29,7 +29,7 @@
 
 use crate::state;
 use crate::ui;
-use burnbox_core::types::{NetMode, Tier, WarmManifest, WarmStatus};
+use burnbox_core::types::{BackendSelection, NetMode, Tier, WarmManifest, WarmStatus};
 use burnbox_core::util::{burnbox_home, now_iso8601, write_atomic};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -136,17 +136,6 @@ fn tart_on_path() -> bool {
         .any(|d| Path::new(d).join("tart").is_file())
 }
 
-fn tart_quiet(args: &[&str]) -> bool {
-    Command::new("tart")
-        .args(args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
 fn tart_output(args: &[&str]) -> Option<String> {
     let out = Command::new("tart")
         .args(args)
@@ -177,10 +166,7 @@ pub fn warm_vm_alive(m: &WarmManifest) -> bool {
     if m.backend == "mock" {
         return true;
     }
-    if !tart_on_path() {
-        return false;
-    }
-    tart_quiet(&["ip", &m.vm_name(), "--resolver", "agent", "--wait", "1"])
+    burnbox_backend::named_vm_alive(&m.backend, &m.vm_name())
 }
 
 /// True when `tart`'s error text means the VM simply is not there any more
@@ -190,48 +176,6 @@ pub fn warm_vm_alive(m: &WarmManifest) -> bool {
 pub fn vm_already_gone(err: &str) -> bool {
     let lower = err.to_ascii_lowercase();
     lower.contains("not found") || lower.contains("does not exist") || lower.contains("no such")
-}
-
-/// Stops and deletes a sandbox VM by name, refusing base images. Shared with
-/// `state::reap` so `burnbox gc` can delete the VM of a dead/kept run manifest
-/// (including a claimed warm VM, which keeps its `burnbox-warm-<hex>` name).
-pub fn stop_and_delete_vm(vm: &str) -> Result<(), String> {
-    if burnbox_backend::is_protected_base(vm, &burnbox_core::Config::builtin()) {
-        return Err(format!("refusing to delete protected base image '{vm}'"));
-    }
-    if !tart_on_path() {
-        // Nothing we can delete without tart. Report it so callers keep any
-        // manifest and retry on the next gc instead of silently leaking the VM.
-        return Err(format!("tart not on PATH: cannot stop/delete '{vm}' yet"));
-    }
-    let _ = Command::new("tart")
-        .args(["stop", vm])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    match Command::new("tart")
-        .args(["delete", vm])
-        .stdin(std::process::Stdio::null())
-        .output()
-    {
-        Ok(o) if o.status.success() => Ok(()),
-        Ok(o) => {
-            let msg = format!(
-                "tart delete {vm}: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
-            // The VM is already gone (deleted by hand, or it died): the caller's
-            // goal — "this VM no longer exists" — holds, so don't hold the
-            // manifest hostage to a delete that can never succeed.
-            if vm_already_gone(&msg) {
-                Ok(())
-            } else {
-                Err(msg)
-            }
-        }
-        Err(e) => Err(format!("tart delete {vm}: {e}")),
-    }
 }
 
 fn remove_warm_workdir(m: &WarmManifest) -> Result<(), String> {
@@ -275,10 +219,10 @@ pub fn posture_matches(warm_net: NetMode, run_net: NetMode) -> bool {
 /// Requires tier == Linux (the only pooled tier), backend == tart, a live VM
 /// with an answering guest agent, and a matching net posture.
 fn pick_candidate(tier: Tier, net: NetMode, backend: &str) -> Option<(WarmManifest, String)> {
-    if tier != Tier::Linux || (backend != "tart" && backend != "mock") {
+    if tier != Tier::Linux || !matches!(backend, "tart" | "mock" | "container") {
         return None;
     }
-    if backend == "tart" && !tart_on_path() {
+    if backend == "container" && net != NetMode::None {
         return None;
     }
     for m in list_warm() {
@@ -294,13 +238,13 @@ fn pick_candidate(tier: Tier, net: NetMode, backend: &str) -> Option<(WarmManife
         if !warm_vm_alive(&m) {
             continue;
         }
-        let ip = if m.backend == "mock" {
-            "in-memory://burnbox".to_string()
-        } else {
-            match tart_output(&["ip", &m.vm_name()]) {
+        let ip = match m.backend.as_str() {
+            "mock" => "in-memory://burnbox".to_string(),
+            "container" => format!("offline://{}", m.vm_name()),
+            _ => match tart_output(&["ip", &m.vm_name()]) {
                 Some(ip) if !ip.is_empty() => ip.lines().next().unwrap_or("").trim().to_string(),
                 _ => continue,
-            }
+            },
         };
         if m.backend == "tart" && ip.parse::<std::net::IpAddr>().is_err() {
             continue;
@@ -362,7 +306,11 @@ pub fn finish_claim(pool_id: &str) {
 pub fn abandon_claim(claim: &Claimed) -> Result<(), String> {
     let vm = format!("burnbox-{}", claim.pool_id);
     if claim.backend != "mock" {
-        stop_and_delete_vm(&vm)?;
+        burnbox_backend::stop_and_delete_named(
+            &claim.backend,
+            &vm,
+            &burnbox_core::Config::builtin(),
+        )?;
     }
     finish_claim(&claim.pool_id);
     Ok(())
@@ -400,7 +348,11 @@ pub fn reap_orphaned_claims() -> OrphanReapReport {
             .unwrap_or_default();
         if backend != "mock" {
             let vm = format!("burnbox-{id}");
-            if let Err(e) = stop_and_delete_vm(&vm) {
+            if let Err(e) = burnbox_backend::stop_and_delete_named(
+                &backend,
+                &vm,
+                &burnbox_core::Config::builtin(),
+            ) {
                 // The claimed VM may still be running; keep the marker so a
                 // later gc (with tart present) can finish the delete.
                 report.errors.push(e);
@@ -449,7 +401,11 @@ pub fn reap_warm() -> WarmReapReport {
         }
         // A mock pool entry has no VM: only its files are reaped.
         if m.backend != "mock" {
-            if let Err(e) = stop_and_delete_vm(&m.vm_name()) {
+            if let Err(e) = burnbox_backend::stop_and_delete_named(
+                &m.backend,
+                &m.vm_name(),
+                &burnbox_core::Config::builtin(),
+            ) {
                 // The VM may still exist; keep the manifest so a later gc (with
                 // tart present) can finish the delete instead of leaking it.
                 report.errors.push(e);
@@ -473,28 +429,36 @@ pub fn reap_warm() -> WarmReapReport {
 // `burnbox warm`
 // ---------------------------------------------------------------------------
 
-/// Boots one clean warm sandbox and records it in the pool.
+/// Builds one warm sandbox with an explicit engine.
 ///
 /// With `BURNBOX_USE_MOCK=1` the deterministic mock backend is used instead of
 /// Tart (tests and CI). The manifest's `backend` field records which one owns
 /// it, and `pick_candidate` only ever matches a warm VM created by the same
 /// backend a run is using.
-pub fn build_one(config: &burnbox_core::Config, net: NetMode) -> Result<WarmManifest, String> {
+pub fn build_one_with_backend(
+    config: &burnbox_core::Config,
+    net: NetMode,
+    selection: BackendSelection,
+) -> Result<WarmManifest, String> {
     use burnbox_backend::tart::TartBackend;
-    use burnbox_backend::{HypervisorBackend, MockBackend};
+    use burnbox_backend::{ContainerBackend, HypervisorBackend, MockBackend};
     use burnbox_core::types::Profile;
 
+    if selection == BackendSelection::Libkrun {
+        return Err(burnbox_backend::LIBKRUN_FUTURE.into());
+    }
+    if selection == BackendSelection::Seatbelt {
+        return Err("warm pool requires a Linux VM backend, not Seatbelt".into());
+    }
+    if selection == BackendSelection::Container && net != NetMode::None {
+        return Err("Apple container warm sandboxes require --net none".into());
+    }
+
     let mock = std::env::var("BURNBOX_USE_MOCK").ok().as_deref() == Some("1");
-    let backend: std::sync::Arc<dyn HypervisorBackend> = if mock {
-        std::sync::Arc::new(MockBackend::new())
-    } else {
-        std::sync::Arc::new(TartBackend::new())
-    };
     let id = burnbox_core::types::new_warm_id();
     let workdir = burnbox_core::types::default_warm_workdir(&id)?;
-    fs::create_dir_all(&workdir).map_err(|e| format!("create {}: {e}", workdir.display()))?;
-    // A spec with no host target: the warm VM never syncs host files, so it can
-    // never carry secrets or a copy of $HOME.
+    // A spec with no host target: the warm VM never syncs host files, so it
+    // can never carry secrets or a copy of $HOME.
     let mut spec = burnbox_core::build_spec(
         id.clone(),
         PathBuf::new(),
@@ -523,11 +487,51 @@ pub fn build_one(config: &burnbox_core::Config, net: NetMode) -> Result<WarmMani
     spec.workdir = workdir.clone();
     spec.egress_log = workdir.join("egress.log");
     spec.keep = false;
+    spec.backend = selection;
 
+    let backend: std::sync::Arc<dyn HypervisorBackend> = if mock {
+        std::sync::Arc::new(MockBackend::new())
+    } else {
+        match selection {
+            BackendSelection::Container => std::sync::Arc::new(ContainerBackend::new()),
+            BackendSelection::Tart => std::sync::Arc::new(TartBackend::new()),
+            BackendSelection::Auto => {
+                // Preserve the traditional Tart warm pool by default.  An
+                // offline container is selected only when all of its read-only
+                // prerequisites are already satisfied.
+                if net == NetMode::None
+                    && ContainerBackend::new().check_prereqs(&spec, config).ok
+                {
+                    std::sync::Arc::new(ContainerBackend::new())
+                } else {
+                    std::sync::Arc::new(TartBackend::new())
+                }
+            }
+            BackendSelection::Libkrun | BackendSelection::Seatbelt => unreachable!(),
+        }
+    };
+    if !mock {
+        let report = backend.check_prereqs(&spec, config);
+        if !report.ok {
+            let detail = if report.hints.is_empty() {
+                report.missing.join("; ")
+            } else {
+                report.hints.join("; ")
+            };
+            return Err(format!("backend {} is not ready: {detail}", backend.id()));
+        }
+        spec.backend = if backend.id() == "container" {
+            BackendSelection::Container
+        } else {
+            BackendSelection::Tart
+        };
+    }
+
+    fs::create_dir_all(&workdir).map_err(|e| format!("create {}: {e}", workdir.display()))?;
     let mut manifest = WarmManifest {
         id: id.clone(),
         tier: Tier::Linux,
-        backend: if mock { "mock".into() } else { "tart".into() },
+        backend: backend.id().into(),
         net,
         pid: std::process::id(),
         created_at: now_iso8601(),
@@ -576,14 +580,18 @@ pub fn cmd_warm(args: &crate::cli::WarmArgs) -> i32 {
     }
     let mock = std::env::var("BURNBOX_USE_MOCK").ok().as_deref() == Some("1");
     if !mock {
+        if args.backend == BackendSelection::Container && args.net != NetMode::None {
+            ui::err_line("Apple container warm sandboxes require --net none");
+            return 2;
+        }
         if !cfg!(target_os = "macos") {
             ui::err_line(
-                "burnbox warm needs macOS + Tart (Tier 2 Linux microVMs are macOS-only in Phase 1)",
+                "burnbox warm needs macOS + a VM backend (Tart or Apple container)",
             );
             return 1;
         }
-        if !tart_on_path() {
-            ui::err_line("burnbox warm needs Tart: run `burnbox setup --yes` (or `brew install openai/tools/tart`)");
+        if args.backend == BackendSelection::Tart && !tart_on_path() {
+            ui::err_line("burnbox warm --backend tart needs Tart: run `burnbox setup --yes`");
             return 1;
         }
     }
@@ -601,7 +609,7 @@ pub fn cmd_warm(args: &crate::cli::WarmArgs) -> i32 {
     }
     let mut rc = 0;
     for _ in existing.len()..want {
-        match build_one(&config, args.net) {
+        match build_one_with_backend(&config, args.net, args.backend) {
             Ok(m) => ui::ok_line(&format!(
                 "warm sandbox ready: {} ({} tier, net={}, empty workspace, no host mounts)",
                 m.id, m.tier, m.net
@@ -622,7 +630,11 @@ fn warm_stop() -> i32 {
     for m in &manifests {
         // A mock sandbox has no VM to stop; only real VMs need tart.
         if m.backend != "mock" {
-            if let Err(e) = stop_and_delete_vm(&m.vm_name()) {
+            if let Err(e) = burnbox_backend::stop_and_delete_named(
+                &m.backend,
+                &m.vm_name(),
+                &burnbox_core::Config::builtin(),
+            ) {
                 // The VM may still be running: keep its manifest (and workdir)
                 // so a later `burnbox gc` / `warm --stop` finishes the delete
                 // instead of leaking the VM and claiming it was stopped.
@@ -747,7 +759,12 @@ mod tests {
                 "burnbox-base-linux",
                 &burnbox_core::Config::builtin()
             ));
-            assert!(stop_and_delete_vm("burnbox-base-linux").is_err());
+            assert!(burnbox_backend::stop_and_delete_named(
+                "tart",
+                "burnbox-base-linux",
+                &burnbox_core::Config::builtin(),
+            )
+            .is_err());
         });
     }
 
@@ -945,7 +962,12 @@ mod tests {
             assert!(vm_already_gone("Error: VM 'x' not found"));
             assert!(vm_already_gone("tart delete x: no such VM"));
             assert!(!vm_already_gone("tart delete x: busy"));
-            assert!(stop_and_delete_vm("burnbox-warm-gone00002").is_ok());
+            assert!(burnbox_backend::stop_and_delete_named(
+                "tart",
+                "burnbox-warm-gone00002",
+                &burnbox_core::Config::builtin(),
+            )
+            .is_ok());
 
             let report = reap_warm();
             assert_eq!(report.reaped, vec!["warm-gone00002".to_string()]);
@@ -1001,6 +1023,7 @@ mod tests {
                     count: 1,
                     stop: false,
                     net: NetMode::Allowlist,
+                    backend: BackendSelection::Auto,
                     tier: Some(tier),
                 };
                 assert_eq!(cmd_warm(&args), 2, "{tier:?} must be refused");
@@ -1013,6 +1036,7 @@ mod tests {
                 count: 1,
                 stop: false,
                 net: NetMode::Allowlist,
+                backend: BackendSelection::Auto,
                 tier: Some(Tier::Linux),
             };
             assert_eq!(cmd_warm(&args), 0);

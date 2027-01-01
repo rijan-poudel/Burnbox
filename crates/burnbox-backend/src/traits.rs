@@ -59,6 +59,31 @@ pub trait HypervisorBackend: Send + Sync {
         env: &[(String, String)],
         cwd: &str,
     ) -> Result<ExecResult, String>;
+
+    /// Exports a guest filesystem archive to a host path. The default is the
+    /// Tart-compatible `/workspace` tar stream. Backends with a native export
+    /// command (notably Apple container) override it so callers do not have to
+    /// depend on a guest `tar` binary or silently reuse a stale host mirror.
+    fn export_archive(&self, handle: &InstanceHandle, destination: &Path) -> Result<(), String> {
+        let out = self.exec(handle, "tar cf - . 2>/dev/null", &[], "/workspace")?;
+        if out.exit_code != 0 {
+            return Err(format!(
+                "guest archive failed (exit {}): {}",
+                out.exit_code,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        if out.stdout.is_empty() {
+            return Err("guest archive was empty".to_string());
+        }
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create archive parent {}: {e}", parent.display()))?;
+        }
+        std::fs::write(destination, out.stdout)
+            .map_err(|e| format!("write guest archive {}: {e}", destination.display()))
+    }
+
     /// Launches a long-running command inside the sandbox whose output streams
     /// to the caller's terminal (used by the interactive `run` path). Returns
     /// as soon as the process is started; `stop`/`destroy` tears it down.

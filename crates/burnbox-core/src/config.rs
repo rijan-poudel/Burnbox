@@ -41,6 +41,9 @@ impl Default for Defaults {
 pub struct Images {
     pub linux_base: String,
     pub macos_base: String,
+    /// OCI image used by Apple's `container` backend. Tart cloud images are
+    /// not necessarily OCI images, so this has its own configurable value.
+    pub container_base: String,
 }
 
 impl Default for Images {
@@ -48,6 +51,7 @@ impl Default for Images {
         Self {
             linux_base: "ghcr.io/cirruslabs/ubuntu:latest".into(),
             macos_base: "ghcr.io/cirruslabs/macos-sequoia-base:latest".into(),
+            container_base: "docker.io/library/ubuntu:24.04".into(),
         }
     }
 }
@@ -251,6 +255,9 @@ impl Config {
                 }
                 ("images", "linux_base") => cfg.images.linux_base = parse_str(value)?,
                 ("images", "macos_base") => cfg.images.macos_base = parse_str(value)?,
+                ("images", "container_base") => {
+                    cfg.images.container_base = parse_str(value)?
+                }
                 ("proxy", "ignore_ports") => cfg.proxy.ignore_ports = parse_u16_arr(value)?,
                 ("proxy", "preferred_web_ports") => {
                     cfg.proxy.preferred_web_ports = parse_u16_arr(value)?
@@ -303,6 +310,7 @@ host_bind = "127.0.0.1"
 [images]
 linux_base = "ghcr.io/cirruslabs/ubuntu:latest"
 macos_base = "ghcr.io/cirruslabs/macos-sequoia-base:latest"
+container_base = "docker.io/library/ubuntu:24.04"
 
 [proxy]
 ignore_ports = [22, 53, 68, 631, 5353]

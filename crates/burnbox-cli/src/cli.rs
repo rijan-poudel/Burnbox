@@ -1,6 +1,6 @@
 //! Dependency-free command-line parser for the `burnbox` binary.
 
-use burnbox_core::types::{NetMode, Profile, Tier};
+use burnbox_core::types::{BackendSelection, NetMode, Profile, Tier};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
@@ -28,6 +28,7 @@ pub enum Command {
 pub struct RunArgs {
     pub target: Option<String>,
     pub tier: Option<Tier>,
+    pub backend: BackendSelection,
     pub profile: Option<Profile>,
     pub net: Option<NetMode>,
     pub allow: Vec<String>,
@@ -68,6 +69,7 @@ pub struct InitArgs {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SetupArgs {
     pub tier: Option<String>,
+    pub backend: BackendSelection,
     pub confirm: bool,
 }
 
@@ -75,6 +77,7 @@ pub struct SetupArgs {
 pub struct AuditArgs {
     pub target: Option<String>,
     pub tier: Option<Tier>,
+    pub backend: BackendSelection,
     pub profile: Option<Profile>,
     pub net: Option<NetMode>,
     pub allow: Vec<String>,
@@ -115,6 +118,7 @@ pub struct WarmArgs {
     pub count: usize,
     pub stop: bool,
     pub net: NetMode,
+    pub backend: BackendSelection,
     /// `--tier` accepted for symmetry; only `linux` is poolable in Phase 1.
     pub tier: Option<Tier>,
 }
@@ -125,6 +129,7 @@ impl Default for WarmArgs {
             count: 1,
             stop: false,
             net: NetMode::Allowlist,
+            backend: BackendSelection::Auto,
             tier: None,
         }
     }
@@ -168,10 +173,10 @@ USAGE:
     burnbox audit [TARGET] [OPTIONS]    Pre-flight PASS/WARN/FAIL security receipt
     burnbox init [--tier linux|macos|all] [--yes]
                                         One-time base image setup with disk-size confirmation
-    burnbox setup [--tier linux|macos|all] [--yes]
-                                        One-time host setup: install Tart + Softnet (Homebrew),
-                                        set Softnet's SUID bit (sudo), clone the base image.
-                                        Prints the plan first; --yes executes it.
+    burnbox setup [--backend auto|tart|container] [--tier linux|macos|all] [--yes]
+                                        One-time host setup. Tart installs Tart + Softnet and
+                                        clones the base image; container prepares offline Linux.
+                                        Prints the plan first; --yes executes explicit steps.
     burnbox doctor                      Check hardware, backends, disk, permissions
     burnbox ls [--json]                 List active/kept sandboxes, warm pool and disk usage
     burnbox ports [RUN_ID]              Live forwarded localhost URLs
@@ -195,6 +200,9 @@ USAGE:
 
 RUN OPTIONS:
     --tier auto|lite|linux|macos        Override auto-detected tier
+    --backend auto|container|tart|seatbelt
+                                        Engine selection; container is offline Linux only.
+                                        libkrun is reserved and fails as a future backend.
     --profile web|api|android|macos|interview|agent
     --net allowlist|nat|none            Default: allowlist (LAN/loopback/metadata always blocked)
     --allow DOMAIN                      Allow additional read-only (GET/HEAD) domain
@@ -229,6 +237,7 @@ MCP SERVER (`burnbox mcp`) — JSON-RPC 2.0 over stdio, newline-delimited:
 WARM POOL (`burnbox warm`) — pre-booted Linux clones claimed by `burnbox run`:
     --count N                           Keep N warm sandboxes (default 1)
     --net allowlist|nat|none            Net posture to boot the warm VM with (default allowlist)
+    --backend auto|tart|container       Warm driver; container requires --net none
     --stop                              Stop + delete every warm sandbox and orphaned claims
     A warm VM is a zero-mount, empty-workspace clone (`burnbox-warm-<hex>`) that
     never receives host files or secrets. `run --tier linux` claims a matching one
@@ -315,6 +324,14 @@ pub fn parse(argv: &[String]) -> Result<Command, String> {
     }
 }
 
+pub(crate) fn parse_backend(value: &str) -> Result<BackendSelection, String> {
+    let backend = value.parse::<BackendSelection>()?;
+    if backend == BackendSelection::Libkrun {
+        return Err(burnbox_backend::LIBKRUN_FUTURE.into());
+    }
+    Ok(backend)
+}
+
 fn parse_run(args: &[String]) -> Result<RunArgs, String> {
     let mut out = RunArgs::default();
     let mut i = 0;
@@ -339,6 +356,7 @@ fn parse_run(args: &[String]) -> Result<RunArgs, String> {
                     _ => Some(v.parse::<Tier>()?),
                 };
             }
+            "--backend" => out.backend = parse_backend(&take("--backend")?)?,
             "--profile" => out.profile = Some(take("--profile")?.parse::<Profile>()?),
             "--net" => out.net = Some(take("--net")?.parse::<NetMode>()?),
             "--allow" => out.allow.push(take("--allow")?),
@@ -422,6 +440,7 @@ fn parse_audit(args: &[String]) -> Result<AuditArgs, String> {
                     _ => Some(v.parse::<Tier>()?),
                 };
             }
+            "--backend" => out.backend = parse_backend(&take("--backend")?)?,
             "--profile" => out.profile = Some(take("--profile")?.parse::<Profile>()?),
             "--net" => out.net = Some(take("--net")?.parse::<NetMode>()?),
             "--allow" => out.allow.push(take("--allow")?),
@@ -496,6 +515,10 @@ fn parse_setup(args: &[String]) -> Result<SetupArgs, String> {
                         ))
                     }
                 }
+            }
+            "--backend" => {
+                let v = needs_value("--backend", args, &mut i)?;
+                out.backend = parse_backend(&v)?;
             }
             "--yes" | "-y" => out.confirm = true,
             other => return Err(format!("unknown setup option '{other}'")),
@@ -604,6 +627,7 @@ fn parse_warm(args: &[String]) -> Result<WarmArgs, String> {
             }
             "--stop" => out.stop = true,
             "--net" => out.net = take("--net")?.parse::<NetMode>()?,
+            "--backend" => out.backend = parse_backend(&take("--backend")?)?,
             "--tier" => out.tier = Some(take("--tier")?.parse::<Tier>()?),
             other if other.starts_with('-') => {
                 return Err(format!("unknown warm option '{other}'"));
@@ -781,6 +805,7 @@ mod tests {
         };
         assert_eq!(r.target.as_deref(), Some("./repo"));
         assert_eq!(r.tier, Some(Tier::Linux));
+        assert_eq!(r.backend, BackendSelection::Auto);
         assert_eq!(r.profile, Some(Profile::Agent));
         assert_eq!(r.net, Some(NetMode::Nat));
         assert_eq!(r.allow, vec!["example.com"]);
@@ -795,11 +820,27 @@ mod tests {
     }
 
     #[test]
+    fn parses_backend_selection_without_silently_accepting_future_engines() {
+        let Command::Run(r) = parse(&v(&["run", ".", "--backend", "container"])).unwrap() else {
+            panic!("expected run command");
+        };
+        assert_eq!(r.backend, BackendSelection::Container);
+        let Command::Audit(a) = parse(&v(&["audit", ".", "--backend=tart"])).unwrap() else {
+            panic!("expected audit command");
+        };
+        assert_eq!(a.backend, BackendSelection::Tart);
+        let error = parse(&v(&["run", ".", "--backend", "libkrun"])).unwrap_err();
+        assert!(error.contains("future engine"), "{error}");
+    }
+
+    #[test]
     fn rejects_bad_input() {
         assert!(parse(&v(&["nope"])).is_err());
         assert!(parse(&v(&["run", "--port", "0"])).is_err());
         assert!(parse(&v(&["run", "--port", "abc"])).is_err());
         assert!(parse(&v(&["run", "--net", "bogus"])).is_err());
+        assert!(parse(&v(&["run", "--backend", "bogus"])).is_err());
+        assert!(parse(&v(&["run", "--backend", "libkrun"])).is_err());
         assert!(parse(&v(&["run", "--clipboard", "maybe"])).is_err());
         assert!(parse(&v(&["run", "--env", "NOEQUALS"])).is_err());
         assert!(parse(&v(&["run", "--unknown"])).is_err());

@@ -413,7 +413,7 @@ Burnbox wraps any target in a disposable sandbox, proves it with a security rece
 | :--- | :--- |
 | Repo ships `.env`, `id_rsa`, `.aws/credentials`, a `.npmrc` token, a malicious `.git/hooks/pre-commit` | **One-way sanitizer** strips them (and scrubs `.git/config` PATs) before a single byte crosses the boundary |
 | Installer / take-home reads `~/.ssh`, `~/.aws`, browser profiles | **Zero host `$HOME` mounts ever**; Tier 1 Seatbelt denies them explicitly; Tier 2/3 get a fresh VM |
-| Build script exfiltrates your code to an allowlisted endpoint | **Capability-scoped egress proxy**: read-only domains can only `GET`/`HEAD`; uploads need `--allow-upload <domain>` |
+| Build script exfiltrates your code to an allowlisted endpoint | **Capability-scoped egress proxy**: read-only domains restrict request methods and uploads need `--allow-upload <domain>`; HTTPS inner-method enforcement is a documented limitation |
 | Script scans your LAN, hits `169.254.169.254`, or rebinds DNS to `127.0.0.1` | **Always-blocked CIDRs** (incl. IPv4-mapped `::ffff:` forms) + resolve-once-and-dial-validated-IP DNS-rebinding defense |
 | Agent runs `rm -rf /` | It's inside the sandbox; `burnbox diff` shows the damage, `burnbox undo` rolls back |
 | Crash / Ctrl-C leaves VM running and RAM held | **PID-locked manifests + signal traps + `burnbox gc` reaper**; non-`--keep` sandboxes always stop and delete |
@@ -495,9 +495,13 @@ burnbox redteam --tier linux --json
 
 The network checks use the same capability proxy as a normal run. A proxy
 denial is identified by Burnbox's response body, so an upstream 403 alone does
-not count as proof that Burnbox blocked the request. Mock mode is explicitly
-labeled as simulated and is intended for parser/lifecycle tests, not as a
-substitute for a real VM scorecard.
+not count as proof that Burnbox blocked the request. In particular, HTTPS uses
+`CONNECT`: the current proxy authorizes the tunnel before the encapsulated
+method is visible. Therefore an npm 403 after a successful tunnel (`denied=0`)
+makes check 6 FAIL. This is intentional fail-closed behavior and documents the
+current HTTPS method-enforcement limitation. Mock mode is explicitly labeled
+as simulated and is intended for parser/lifecycle tests, not as a substitute
+for a real VM scorecard.
 
 ---
 
@@ -579,7 +583,7 @@ Deliberately kept sandboxes (`--keep`) survive a plain `burnbox gc`; use
 - **One-way sync only.** Files cross into the sandbox as a scrubbed POSIX tar stream. No host directory is ever mounted. No host `$HOME`.
 - **Sanitizer** drops secrets (`.env*` except examples, `*.pem`, `*.key`, `id_rsa*`, `.ssh`, `.aws`, `.gnupg`, `.kube`, `.npmrc`, `.pypirc`, `.netrc`, `credentials.json`, `*serviceAccount*.json`, `local.properties`, `.git/hooks`, …), scrubs credential lines from `.git/config`, drops escaping symlinks, and skips noisy dep dirs by default. Every skipped path is reported.
 - **Env allowlist.** Only `TERM`, `LANG`, `TZ`, `NO_COLOR` + explicit `--env KEY=VAL` reach the guest. Anything matching `*TOKEN*`, `*SECRET*`, `*KEY*`, `*PASS*`, `AWS_*`, `DATABASE_URL`, … is refused even if you pass it explicitly.
-- **Capability-scoped egress.** HTTP/CONNECT proxy requires a per-run CSPRNG token (32 bytes from `/dev/urandom`, fail-closed — never a weak fallback). Read-only allowlisted domains allow `GET`/`HEAD` only; mutations need `--allow-upload <domain>`. Private/LAN/loopback/metadata/CGNAT CIDRs are always blocked — including IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`) which is unwrapped before matching. DNS is resolved once inside the proxy with every returned IP validated before dialing (DNS-rebinding defense). Sandboxed tools find the proxy through injected `HTTP_PROXY`/`HTTPS_PROXY` (`http://<per-run-token>@host:port`, which curl/npm/pip/git turn into `Proxy-Authorization: Basic`).
+- **Capability-scoped egress.** HTTP/CONNECT proxy requires a per-run CSPRNG token (32 bytes from `/dev/urandom`, fail-closed — never a weak fallback). Read-only allowlisted domains restrict proxy request methods; mutations need `--allow-upload <domain>`. HTTPS `CONNECT` tunnels currently expose only the destination, not the encapsulated method, so method restrictions inside HTTPS are a known limitation; redteam check 6 fails closed when Burnbox cannot verify the denial. Private/LAN/loopback/metadata/CGNAT CIDRs are always blocked — including IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:169.254.169.254`) which is unwrapped before matching. DNS is resolved once inside the proxy with every returned IP validated before dialing (DNS-rebinding defense). Sandboxed tools find the proxy through injected `HTTP_PROXY`/`HTTPS_PROXY` (`http://<per-run-token>@host:port`, which curl/npm/pip/git turn into `Proxy-Authorization: Basic`).
 - **Tier 2/3 egress needs Softnet.** A Tart VM's NIC is filtered by **Softnet** (`tart run --net-softnet`), which drops every non-global IPv4 destination — LAN, link-local/metadata (`169.254.169.254`), CGNAT — and, for `--net none`, blocks `0.0.0.0/0` outright. The capability proxy listens on the VM's gateway IP (the one host address Softnet keeps reachable) with a per-run token. Without Softnet the audit reports `[FAIL] Egress` and refuses to boot — it never claims containment it cannot enforce.
 
   Softnet needs **root** to create its `vmnet` interface and tune DHCP: its README requires either a **SUID bit on the binary** or **passwordless sudo**. Burnbox checks both up front (in `audit`, `doctor`, and `run`) and fails closed with the exact fix rather than mid-boot. One command does all of it (Tart, Softnet, the SUID bit, the base image):

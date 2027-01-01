@@ -207,6 +207,7 @@ pub fn build_spec(
         id,
         target,
         tier,
+        backend: crate::types::BackendSelection::Auto,
         profile,
         net_mode: net_override.unwrap_or(p.net_mode),
         allow_domains,
