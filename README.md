@@ -176,7 +176,7 @@ curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/inst
 Same installer with an explicit version pin or a custom prefix:
 
 ```sh
-curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/install.sh | BURNBOX_VERSION=0.1.0 sh
+curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/install.sh | BURNBOX_VERSION=0.2.0 sh
 curl -fsSL https://github.com/rijan-poudel/Burnbox/releases/latest/download/install.sh | BURNBOX_PREFIX="$HOME/bin" sh
 ```
 
@@ -198,10 +198,10 @@ to be public first. The formula's `caveats` point at the same `burnbox setup
 To publish or refresh the tap after a release:
 
 ```sh
-sh scripts/update_formula.sh 0.1.0
+sh scripts/update_formula.sh 0.2.0
 mkdir -p ../homebrew-tap/Formula
 cp packaging/homebrew/burnbox.rb ../homebrew-tap/Formula/burnbox.rb
-cd ../homebrew-tap && git init && git add -A && git commit -m "burnbox 0.1.0"
+cd ../homebrew-tap && git init && git add -A && git commit -m "burnbox 0.2.0"
 gh repo create rijan-poudel/homebrew-tap --public --source=. --push
 ```
 
