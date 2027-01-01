@@ -1316,6 +1316,7 @@ mod tests {
 
     #[test]
     fn start_attaches_to_an_already_running_warm_vm_instead_of_spawning_tart_run() {
+        let _env_guard = crate::TEST_ENV_LOCK.lock().unwrap();
         // A claimed warm VM already has its own `tart run` (started by the pool
         // builder). `start` must attach to it: asking for its IP and waiting on
         // the guest agent, and NEVER spawning a second `tart run` (which fails

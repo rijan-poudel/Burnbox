@@ -6,6 +6,12 @@ pub mod seatbelt;
 pub mod tart;
 pub mod traits;
 
+/// Tests in this crate run in parallel, but the fake-CLI tests temporarily
+/// replace the process-wide `PATH`. Serialize those tests so one test cannot
+/// restore the real path while another test is still invoking its shim.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub use container::ContainerBackend;
 pub use mock::MockBackend;
 pub use seatbelt::SeatbeltBackend;
