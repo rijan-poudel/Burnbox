@@ -1099,10 +1099,8 @@ mod tests {
     #[test]
     fn fake_container_cli_exercises_the_real_lifecycle_without_host_mutation() {
         use std::os::unix::fs::PermissionsExt;
-        use std::sync::Mutex;
 
-        static ENV_LOCK: Mutex<()> = Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
+        let _guard = crate::TEST_ENV_LOCK.lock().unwrap();
         let root = std::env::temp_dir().join(format!(
             "bb-container-shim-{}",
             std::process::id()
