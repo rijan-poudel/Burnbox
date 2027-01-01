@@ -37,6 +37,39 @@ fn binary_exists(name: &str) -> bool {
         .any(|dir| Path::new(dir).join(name).is_file())
 }
 
+/// First `name` found on PATH, the way a shell resolves it.
+fn binary_on_path(name: &str) -> Option<std::path::PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// True when the `burnbox` a shell would run (first on PATH) is a different
+/// file from the running executable — the classic "installed 0.2.1 but
+/// `burnbox --version` still reports 0.1.0" trap when an older copy sits
+/// earlier on PATH (Homebrew's `/opt/homebrew/bin` before `~/.local/bin`).
+fn is_shadowed(me: &Path, resolved: Option<&Path>) -> bool {
+    let Some(other) = resolved else {
+        return false;
+    };
+    match (me.canonicalize(), other.canonicalize()) {
+        (Ok(a), Ok(b)) => a != b,
+        _ => me != other,
+    }
+}
+
+/// The `--version` line of another burnbox binary, for the shadow warning.
+fn other_version(path: &Path) -> String {
+    Command::new(path)
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown version".into())
+}
+
 fn docker_has_network_none() -> Option<bool> {
     let out = Command::new("docker")
         .args(["info", "--format", "{{json .}}"])
@@ -63,6 +96,13 @@ pub fn run() -> i32 {
     let arch = std::env::consts::ARCH;
     line("OS / arch", &format!("{os} / {arch}"));
     line("Host", &hw_model());
+    // Which binary is actually answering. If another `burnbox` comes first on
+    // PATH, say so with the fix — otherwise a fresh install can look like it
+    // "did not take" (`burnbox --version` keeps printing the old version).
+    let me = std::env::current_exe().ok();
+    if let Some(me) = &me {
+        line("Binary", &me.display().to_string());
+    }
     if cfg!(target_os = "macos") {
         line(
             "Apple Silicon",
@@ -250,6 +290,31 @@ pub fn run() -> i32 {
         None => println!("  {} startswith/loopback never allowlisted", ui::green("✓")),
     }
 
+    if let Some(me) = &me {
+        let on_path = binary_on_path("burnbox");
+        if is_shadowed(me, on_path.as_deref()) {
+            let other = on_path.expect("is_shadowed implies Some");
+            println!(
+                "\n{} another burnbox earlier on your PATH: {} ({})",
+                ui::yellow("!"),
+                other.display(),
+                other_version(&other)
+            );
+            if let Some(dir) = me.parent() {
+                println!(
+                    "      {} put the binary you are running first: export PATH=\"{}:$PATH\" && hash -r",
+                    ui::dim("fix:"),
+                    dir.display()
+                );
+            }
+            println!(
+                "      {} or remove the other copy: rm \"{}\"",
+                ui::dim("fix:"),
+                other.display()
+            );
+        }
+    }
+
     println!(
         "\n{}",
         ui::dim("Note: run/audit/doctor never install anything and never escalate — the only sudo call is `sudo -n true`, a probe for passwordless sudo (Softnet). `burnbox setup --yes` is the one explicit command that runs Homebrew, sudo and tart clone; without --yes it just prints the plan.")
@@ -276,4 +341,58 @@ fn dir_size(path: &Path) -> u64 {
         }
     }
     total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmpdir(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("bb-doctor-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_shadowing_burnbox_earlier_on_path_is_detected() {
+        let dir = tmpdir("shadow");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let me = a.join("burnbox");
+        let old = b.join("burnbox");
+        std::fs::write(&me, b"new").unwrap();
+        std::fs::write(&old, b"old").unwrap();
+        assert!(is_shadowed(&me, Some(&old)), "a different file must count as shadowing");
+        assert!(!is_shadowed(&me, Some(&me)), "the same file is not shadowing");
+        assert!(!is_shadowed(&me, None), "nothing on PATH is not shadowing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_path_entry_wins_like_a_shell() {
+        let dir = tmpdir("path");
+        let first = dir.join("first");
+        let second = dir.join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(first.join("burnbox-probe"), b"1").unwrap();
+        std::fs::write(second.join("burnbox-probe"), b"2").unwrap();
+        let guard = crate::test_env::lock();
+        let prev = std::env::var_os("PATH");
+        std::env::set_var(
+            "PATH",
+            format!("{}:{}", second.display(), first.display()),
+        );
+        let got = binary_on_path("burnbox-probe").unwrap();
+        match prev {
+            Some(p) => std::env::set_var("PATH", p),
+            None => std::env::remove_var("PATH"),
+        }
+        drop(guard);
+        assert_eq!(got, second.join("burnbox-probe"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
