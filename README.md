@@ -198,16 +198,22 @@ to be public first. The formula's `caveats` point at the same `burnbox setup
 To publish or refresh the tap after a release:
 
 ```sh
-sh scripts/update_formula.sh 0.2.0
-mkdir -p ../homebrew-tap/Formula
-cp packaging/homebrew/burnbox.rb ../homebrew-tap/Formula/burnbox.rb
-cd ../homebrew-tap && git init && git add -A && git commit -m "burnbox 0.2.0"
-gh repo create rijan-poudel/homebrew-tap --public --source=. --push
+sh scripts/update_formula.sh 0.2.0 --tap
 ```
 
-`scripts/update_formula.sh` reads the digest for `burnbox-darwin-arm64.tar.gz`
-straight out of the release's `SHA256SUMS` and writes it (and the version) into
-the formula.
+That reads the digest for `burnbox-darwin-arm64.tar.gz` from the release's
+`SHA256SUMS` (falling back to the asset digest on the GitHub Releases API if the
+download is blocked), writes the version and digest into
+`packaging/homebrew/burnbox.rb`, and — with `--tap` — commits the result to
+`rijan-poudel/homebrew-tap` as `Formula/burnbox.rb`. It needs a `gh` login (or
+`GH_TOKEN`) that can write the tap repository.
+
+The release workflow runs the same script after publishing, so `main`'s formula
+is re-pinned automatically; the tap push is automated too when the repository
+secret `HOMEBREW_TAP_TOKEN` (a token with write access to
+`rijan-poudel/homebrew-tap`) is set — otherwise the workflow prints a notice and
+you run the `--tap` command above once. Without `--tap`, the script prints the
+manual copy/push steps instead.
 
 ### Manual download
 

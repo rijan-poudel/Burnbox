@@ -1,6 +1,7 @@
 name: Release
 
-# Cut a release by pushing a version tag:
+# Cut a release by bumping [workspace.package] version in Cargo.toml, then
+# pushing a matching tag:
 #   git tag v0.1.0 && git push origin v0.1.0
 # ...or run this workflow by hand from the Actions tab (workflow_dispatch).
 #
@@ -10,7 +11,9 @@ name: Release
 # SHA256SUMS, and attaches the archives, SHA256SUMS and install.sh to the
 # GitHub Release. install.sh and the Homebrew formula download exactly these
 # files. `cargo test --workspace` runs once (linux-x86_64 job) before anything
-# is published.
+# is published. After publishing, the homebrew-formula job re-pins
+# packaging/homebrew/burnbox.rb to the new tarball (and pushes the tap when
+# the HOMEBREW_TAP_TOKEN secret is configured).
 
 on:
   push:
@@ -269,3 +272,50 @@ jobs:
             Each archive holds a single top-level directory `burnbox-<platform>/`
             containing `burnbox`, `LICENSE`, `README.md` and the bundled sample
             app `examples/hello-web/index.html`.
+
+  # After the assets are published, re-pin the Homebrew formula to the release
+  # that just went out: the in-repo packaging/homebrew/burnbox.rb (so main never
+  # keeps the all-zeros placeholder past a release) and, when HOMEBREW_TAP_TOKEN
+  # is configured, the tap repository too. Best effort: a failure here never
+  # hides a published release, and the script's --tap mode does the same by hand.
+  homebrew-formula:
+    name: pin the Homebrew formula
+    needs: [publish]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: Resolve the version
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -eu
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Pin the in-repo formula
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -eu
+          PUSH_FORMULA=1 FORMULA_BRANCH=main sh scripts/update_formula.sh "$VERSION"
+
+      - name: Push the formula to the tap
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -eu
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::notice title=homebrew-tap skipped::HOMEBREW_TAP_TOKEN is not set; run 'sh scripts/update_formula.sh $VERSION --tap' with a token that can write rijan-poudel/homebrew-tap"
+            exit 0
+          fi
+          sh scripts/update_formula.sh "$VERSION" --tap

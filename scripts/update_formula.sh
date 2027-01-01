@@ -116,7 +116,11 @@ else
         say "  SHA256SUMS download unavailable; falling back to the GitHub Releases API digest"
         API="https://api.github.com/repos/$REPO/releases/tags/v$VERSION"
         BODY="$TMP/release.json"
-        if command -v curl >/dev/null 2>&1; then
+        if command -v gh >/dev/null 2>&1; then
+            # Authenticated when GH_TOKEN is set (CI), which also dodges the
+            # 60-requests-per-hour unauthenticated rate limit.
+            gh api "repos/$REPO/releases/tags/v$VERSION" > "$BODY" 2>/dev/null || true
+        elif command -v curl >/dev/null 2>&1; then
             curl -fsSL --connect-timeout 15 --max-time 60 -o "$BODY" "$API" || true
         elif command -v wget >/dev/null 2>&1; then
             wget -q -O "$BODY" "$API" || true
